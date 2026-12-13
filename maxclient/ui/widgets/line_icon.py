@@ -10,10 +10,11 @@ from functools import lru_cache
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
 
 _PATHS = {
+    'latest': '<path d="M12 3v14M5.5 10.5 12 17l6.5-6.5M5 21h14"/>',
     'rail_chats': '<path d="M20 11.3a7.6 7.6 0 0 1-8 7.2 9.4 9.4 0 0 1-3-.5L4 20l1.2-4A6.8 6.8 0 0 1 4 12a7.6 7.6 0 0 1 8-7.2 7.7 7.7 0 0 1 8 6.5ZM7 11.7a1 1 0 1 0 2 0 1 1 0 1 0-2 0Zm4 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0Zm4 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z" fill="currentColor" fill-rule="evenodd" stroke="none"/>',
     'rail_unread': '<path d="M19.5 10.9a7.5 7.5 0 0 1-7.5 7.2c-1.1 0-2.2-.2-3.1-.5l-4.9 2 1.2-4A7 7 0 0 1 4 11.7a7.7 7.7 0 0 1 8-7.3c1.7 0 3.4.6 4.6 1.6Z" fill="currentColor" stroke="none"/><circle cx="18.5" cy="5.5" r="3.3" fill="currentColor" stroke="white" stroke-width="1.3"/>',
     'rail_contacts': '<circle cx="8.6" cy="7.2" r="3.3" fill="currentColor" stroke="none"/><path d="M2.8 19v-1.4a5.8 5.8 0 0 1 11.6 0V19c0 1.6-11.6 1.6-11.6 0Z" fill="currentColor" stroke="none"/><path d="M15.6 4.7a3.2 3.2 0 1 1 0 5.8 5.6 5.6 0 0 0 0-5.8Zm.8 8a5.6 5.6 0 0 1 4.9 5.5v1.1c0 .8-2.4 1.2-5 1a5.8 5.8 0 0 0 .4-2.3 8.2 8.2 0 0 0-1.9-5.2c.6-.1 1.1-.1 1.6-.1Z" fill="currentColor" stroke="none"/>',
@@ -89,20 +90,26 @@ def line_icon(name: str, color: str = '#777D85', size: int = 24) -> QIcon:
 class RailButton(QPushButton):
     """The icon, short label and real unread counter form one keyboard target."""
 
+    ROW_HEIGHT = 66
+
     def __init__(self, icon_name: str, text: str, *, checkable: bool = False, parent=None):
         super().__init__(parent)
         self.icon_name = icon_name
         self._counter = 0
+        self._unread_dot = False
         self._dark = False
         self.setObjectName('RailButton')
         self.setCheckable(checkable)
-        self.setFixedSize(64, 66)
+        # Folder buttons share the 64px rail with a scrollbar when it is visible.
+        self.setFixedHeight(self.ROW_HEIGHT)
+        self.setMaximumWidth(64)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(text)
         self.setAccessibleName(text)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(2, 9, 2, 7)
-        layout.setSpacing(4)
+        layout.setContentsMargins(2, 14, 2, 7)
+        layout.setSpacing(0)
         self.icon_label = QLabel()
         self.icon_label.setFixedHeight(25)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -120,8 +127,9 @@ class RailButton(QPushButton):
         self.toggled.connect(self._refresh)
         self._refresh()
 
-    def set_counter(self, count: int) -> None:
+    def set_counter(self, count: int, *, unread_dot: bool = False) -> None:
         self._counter = max(0, int(count or 0))
+        self._unread_dot = not self._counter and unread_dot
         self._refresh()
 
     def set_dark(self, dark: bool) -> None:
@@ -139,11 +147,42 @@ class RailButton(QPushButton):
             rail_icon = 'rail_settings'
         self.icon_label.setPixmap(line_icon(rail_icon, color, 25).pixmap(25, 25))
         self.label.setStyleSheet(f'background:transparent;color:{color};font-size:10px;font-weight:400;')
-        self.badge.setVisible(self._counter > 0)
+        self.badge.setVisible(self._counter > 0 or self._unread_dot)
+        if self._unread_dot:
+            self.badge.clear()
+            fill = '#5BAAFF' if self._dark else '#0066C7'
+            border = '#141821' if self._dark else '#FFFFFF'
+            self.badge.setStyleSheet(
+                f'background:{fill};border:1px solid {border};border-radius:6px;padding:0;')
+            self._position_badge()
+            return
+        self.badge.clear()
         if self._counter:
             text = str(self._counter) if self._counter < 1000 else '999+'
             self.badge.setText(text)
-            width = max(18, self.badge.fontMetrics().horizontalAdvance(text) + 8)
-            self.badge.setGeometry(min(43, 61 - width), 4, width, 17)
-            self.badge.setStyleSheet(f'background:{color};color:white;border:1px solid white;border-radius:8px;font-size:10px;padding:0;')
+            if self._dark:
+                fill = '#5BAAFF' if selected else '#9CA8BA'
+                ink = '#141821'
+            else:
+                fill = '#0066C7' if selected else '#596779'
+                ink = '#FFFFFF'
+            self.badge.setStyleSheet(
+                f'background:{fill};color:{ink};border:1px solid {ink};'
+                'border-radius:9px;font-size:11px;font-weight:600;padding:0;')
+            self._position_badge()
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if self._counter or self._unread_dot:
+            self._position_badge()
+
+    def _position_badge(self) -> None:
+        if self._unread_dot:
+            self.badge.setGeometry(self.width() - 17, 5, 12, 12)
+            return
+        # Measure the styled label, including its border, even before first show.
+        hint = self.badge.sizeHint()
+        height = max(18, hint.height())
+        width = max(height, hint.width() + 6)
+        self.badge.setGeometry(self.width() - width - 2, 2, width, height)
 

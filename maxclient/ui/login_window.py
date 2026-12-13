@@ -9,7 +9,8 @@ from enum import Enum, auto
 from typing import Optional
 import uuid
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -30,6 +31,12 @@ from ..protocol.errors import MaxLoginFailed
 from .assets import logo_pixmap
 from .async_runner import run_async
 from .qr_login_panel import QrLoginPanel
+
+_REGISTRATION_URL = "https://web.max.ru/"
+_REGISTRATION_HINT = (
+    "В браузере откроется официальный сайт MAX.\n"
+    "После регистрации вернитесь и войдите в MAXIM отдельно."
+)
 
 # Why the saved sign-in did not open. The saved credential is never removed here.
 SESSION_ENDED_TEXT = (
@@ -103,6 +110,7 @@ class LoginWindow(QWidget):
         card = QFrame()
         card.setFixedWidth(380)
         col = QVBoxLayout(card)
+        self._form_layout = col
         col.setSpacing(14)
         col.setAlignment(Qt.AlignmentFlag.AlignTop)
 
@@ -218,6 +226,22 @@ class LoginWindow(QWidget):
         self.qr_panel.hide()
         col.addWidget(self.qr_panel)
 
+        registration = QVBoxLayout()
+        registration.setSpacing(4)
+        self.btn_register = QPushButton("Создать аккаунт")
+        self.btn_register.setObjectName("CreateAccountButton")
+        self.btn_register.setToolTip(_REGISTRATION_URL)
+        self.btn_register.setAccessibleDescription(_REGISTRATION_HINT)
+        self.btn_register.clicked.connect(self._open_registration)
+        registration.addWidget(self.btn_register)
+        self.registration_hint = QLabel(_REGISTRATION_HINT)
+        self.registration_hint.setObjectName("ChatSubtitle")
+        self.registration_hint.setWordWrap(True)
+        self.registration_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.registration_hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        registration.addWidget(self.registration_hint)
+        col.addLayout(registration)
+
         center.addWidget(card)
         center.addStretch(1)
         root.addLayout(center)
@@ -240,6 +264,10 @@ class LoginWindow(QWidget):
         self.qr_panel.activate()
 
     def _render(self) -> None:
+        show_registration = not self._mode_qr and self._step == _Step.PHONE
+        self.btn_register.setVisible(show_registration)
+        self.registration_hint.setVisible(show_registration)
+        self.registration_hint.setText(_REGISTRATION_HINT)
         self.qr_panel.setVisible(self._mode_qr)
         self.hint.setVisible(not self._mode_qr)
         self.primary.setVisible(not self._mode_qr)
@@ -281,6 +309,7 @@ class LoginWindow(QWidget):
         self.btn_sms.setDisabled(busy)
         self.btn_token.setDisabled(busy)
         self.btn_qr.setDisabled(busy)
+        self.btn_register.setDisabled(busy)
         self.import_session.setDisabled(busy)
         self.resend.setDisabled(busy)
         self.retry_restore.setDisabled(busy)
@@ -289,6 +318,9 @@ class LoginWindow(QWidget):
             self._render()
 
     def _set_error(self, text: Optional[str]) -> None:
+        # Leave space for the longer restore message and retry button on small screens.
+        compact = text and self._mode_token and not self._mode_qr
+        self._form_layout.setSpacing(4 if compact else 14)
         if text:
             self.error.setText(text)
             self.error.show()
@@ -303,6 +335,18 @@ class LoginWindow(QWidget):
         self.retry_restore.setVisible(retry)
 
     # ───────────────────────── actions ─────────────────────────
+
+    def _open_registration(self) -> None:
+        if self._busy or self.btn_register.isHidden():
+            return
+        try:
+            opened = QDesktopServices.openUrl(QUrl(_REGISTRATION_URL))
+        except (OSError, RuntimeError):
+            opened = False
+        self.registration_hint.setText(
+            _REGISTRATION_HINT if opened else
+            f"Не удалось открыть браузер.\nОткройте {_REGISTRATION_URL} вручную."
+        )
 
     def _primary(self) -> None:
         if self._busy:

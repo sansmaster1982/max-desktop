@@ -7,6 +7,7 @@ These are local translations, not claimed to be official MAX catalogue entries.
 MESSAGE_ACTION_TRANSLATIONS = {
     'Копировать текст': ('Copy text', 'Copiar texto', 'Copiar texto', 'Copier le texte', 'Matnni nusxalash', 'Капіяваць тэкст'),
     'Ответить': ('Reply', 'Responder', 'Responder', 'Répondre', 'Javob berish', 'Адказаць'),
+    'Ответ на сообщение': ('Reply to message', 'Respuesta al mensaje', 'Resposta à mensagem', 'Réponse au message', 'Xabarga javob', 'Адказ на паведамленне'),
     'Переслать…': ('Forward…', 'Reenviar…', 'Encaminhar…', 'Transférer…', 'Boshqaga yuborish…', 'Пераслаць…'),
     'Изменить…': ('Edit…', 'Editar…', 'Editar…', 'Modifier…', 'Tahrirlash…', 'Змяніць…'),
     'Реакция': ('Reaction', 'Reacción', 'Reação', 'Réaction', 'Reaksiya', 'Рэакцыя'),

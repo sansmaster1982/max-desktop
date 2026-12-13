@@ -302,6 +302,11 @@ class MaxClient:
         return self._sock is not None and not self._closed
 
     @property
+    def is_reconnecting(self) -> bool:
+        """True through the automatic reconnect's cache refresh."""
+        return self._reconnect_running
+
+    @property
     def token(self) -> Optional[str]:
         return self._token
 
@@ -868,27 +873,34 @@ class MaxClient:
                     context = self.authenticated_session
                     if self.on_reauthenticated is not None:
                         if context is None or context.transport is not my_sock:
+                            with self._reconnect_lock:
+                                if self._reconnect_stop is not ev:
+                                    return
+                                if self._lost_confirmed_connection(ev):
+                                    attempt += 1
+                                    continue
+                                if self._sock is not None and self._sock is not my_sock:
+                                    self._stop_reconnect(join_timeout=0.0)
+                                    return
                             raise MaxWriteOutcomeUnknown("Reconnected LOGIN session was replaced")
                         try:
                             accepted = self.on_reauthenticated(login_frame, context)
                         except Exception:
+                            accepted = False
+                        with self._reconnect_lock:
                             if self._reconnect_stop is not ev:
                                 return
                             if self.authenticated_session is not context:
-                                with self._reconnect_lock:
-                                    if self._reconnect_stop is ev:
-                                        self._stop_reconnect(join_timeout=0.0)
-                                        self._end_uploads_if_offline()
-                                return  # A newer LOGIN owns the same or a replacement socket.
-                            raise MaxWriteOutcomeUnknown("Reconnected account state was not confirmed") from None
-                        if self._reconnect_stop is not ev:
-                            return
-                        if self.authenticated_session is not context:
-                            with self._reconnect_lock:
-                                if self._reconnect_stop is ev:
-                                    self._stop_reconnect(join_timeout=0.0)
-                                    self._end_uploads_if_offline()
-                            return
+                                # LOGIN already succeeded. If its socket died while
+                                # the cache was refreshing, the reader could not
+                                # launch another worker because this one was alive.
+                                if self._lost_confirmed_connection(ev):
+                                    attempt += 1
+                                    continue
+                                # Never tear down a replacement session.
+                                self._stop_reconnect(join_timeout=0.0)
+                                self._end_uploads_if_offline()
+                                return
                         if accepted is False:
                             raise MaxWriteOutcomeUnknown("Reconnected account state was not confirmed")
                 if self._reconnect_stop is not ev:
@@ -962,6 +974,16 @@ class MaxClient:
                     return
                 self._debug(f"reconnect failed: {type(e).__name__}")
                 attempt += 1
+
+    def _lost_confirmed_connection(self, ev) -> bool:
+        """Under reconnect lock, count a confirmed login lost before cache refresh finished."""
+        if (self._sock is None and self._auth_session is None
+                and self._state == ConnectionState.RECONNECTING and self._reconnect_stop is ev
+                and self.auto_reconnect and self._token and not self._closed
+                and self._reconnect_running and not ev.is_set()):
+            self._reconnect_ok_ts.append(time.monotonic())
+            return True
+        return False
 
     # ───────────────────────── request / response ─────────────────────────
 
@@ -1374,6 +1396,7 @@ class MaxClient:
         source_post_id: Optional[int] = None,
         post_id: Optional[int] = None,
         elements: Optional[list[dict]] = None,
+        on_cid: Optional[Callable[[int], None]] = None,
         expected_session: Optional[AuthenticatedSession] = None,
     ) -> dict:
         """Отправить сообщение. SEND_MESSAGE(64) адресуется РОВНО одним полем
@@ -1424,6 +1447,11 @@ class MaxClient:
         if post_id is not None:
             _require_packet_int(post_id, "post_id")
 
+        # Record the actual wire id before transport. Never guess it from
+        # the time of the UI click and never reuse it for an automatic resend.
+        if on_cid is not None:
+            on_cid(cid)
+
         def _send(target: dict) -> MaxFrame:
             payload = dict(target)
             payload["message"] = message
@@ -1452,7 +1480,12 @@ class MaxClient:
 
         if not f.ok:
             raise MaxError(f"SEND_MESSAGE: {f.error_text()}")
-        return self._confirmed_message_write(f, "SEND_MESSAGE", require_chat=True)
+        result = self._confirmed_message_write(f, "SEND_MESSAGE", require_chat=True)
+        if on_cid is not None and 'cid' in result['message']:
+            received = result['message']['cid']
+            if type(received) is not int or received != cid:
+                raise MaxWriteOutcomeUnknown('Сервер не подтвердил нужное сообщение. Перед повтором проверьте чат.')
+        return result
 
     def _write_frame(self, opcode: int, payload: dict | None, *,
                      expected_session: Optional[AuthenticatedSession] = None) -> MaxFrame:
@@ -1492,12 +1525,13 @@ class MaxClient:
                          elements: Optional[list[dict]] = None,
                          post_id: Optional[int] = None,
                          peer_user_id: Optional[int] = None,
+                         on_cid: Optional[Callable[[int], None]] = None,
                          expected_session: Optional[AuthenticatedSession] = None) -> dict:
         """Reply with the current web client's message.link shape, no retry."""
         return self.send_message(chat_id, text, attaches=attaches, elements=elements,
                                  post_id=post_id, peer_user_id=peer_user_id,
                                  reply_to_message_id=message_id, allow_dialog_fallback=False,
-                                 expected_session=expected_session)
+                                 on_cid=on_cid, expected_session=expected_session)
 
     def forward_message(self, source_chat_id: int, message_id: int, target_chat_id: int, *,
                         source_post_id: Optional[int] = None, post_id: Optional[int] = None,

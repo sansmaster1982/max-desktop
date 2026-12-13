@@ -10,11 +10,10 @@ from ..core.i18n import tr
 from ..core.models import Message
 from ..core.conversation_preview_service import ConversationPreviewResult
 from .async_runner import run_async
-from .chat_view import _DayDivider
+from .chat_view import _DayDivider, _day_key, _sync_reply_previews, _visible_history_rows
 from .theme import palette_for
 from .timeline_photos import PhotoPreview
 from .widgets.chat_wallpaper import ChatWallpaper
-from .widgets.common import fmt_day_divider
 from .widgets.message_bubble import MessageBubble
 
 
@@ -150,20 +149,55 @@ class ChatPreviewDialog(QDialog):
                 self.notice.setText(tr('Не удалось загрузить предпросмотр.', self.settings.ui_language))
                 self.retry.show()
                 return
-            self.title.setText(result.title)
-            self._render(result.messages)
+            try:
+                rows = _visible_history_rows(self.service, context.owner_id, context.chat_id, result.messages)
+            except ValueError:
+                self.reject()
+                return
+            if self._current():
+                self.title.setText(result.title)
+                self._render(rows)
 
         run_async(work, on_done=finished, on_error=lambda _error: finished())
 
-    def _render(self, messages):
+    def refresh_dates(self):
+        for divider in self.container.findChildren(_DayDivider):
+            divider.refresh_date()
+
+    def refresh_deletions(self, event):
+        if (not self._bubbles or not self._current() or event.chat_id != self.context.chat_id
+                or event.session_context is not self.context.session_context):
+            return
+        original = [bubble.msg for bubble in self._bubbles]
+        if not set(event.message_ids).intersection(m.id for m in original):
+            return
+        try:
+            rows = _visible_history_rows(self.service, self.context.owner_id, self.context.chat_id, original)
+        except ValueError:
+            self.reject()
+            return
+        if len(rows) == len(original):
+            return
+        # Rows and dividers sit between the leading stretch and the empty notice.
+        bar = self.scroll.verticalScrollBar()
+        old_position = bar.value()
+        self._bubbles.clear()
+        while self.messages.count() > 2:
+            widget = self.messages.takeAt(1).widget()
+            widget.hide()
+            widget.deleteLater()
+        self._render(rows, follow_end=False)
+        bar.setValue(old_position)
+
+    def _render(self, messages, *, follow_end=True):
         self.notice.setVisible(not messages)
         self.notice.setText(tr('Сообщений пока нет', self.settings.ui_language))
         palette = palette_for(self.settings.theme)
         previous_day = None
         for message in messages:
-            day = fmt_day_divider(message.time_ms)
+            day = _day_key(message.time_ms)
             if day != previous_day:
-                label = _DayDivider(day)
+                label = _DayDivider(message.time_ms)
                 label.setObjectName('DayDivider')
                 self.messages.insertWidget(self.messages.count() - 1, label)
                 previous_day = day
@@ -173,7 +207,9 @@ class ChatPreviewDialog(QDialog):
             _passive_bubble(bubble)
             self._bubbles.append(bubble)
             self.messages.insertWidget(self.messages.count() - 1, bubble)
-        QTimer.singleShot(0, self._scroll_bottom)
+        _sync_reply_previews(self._bubbles)
+        if follow_end:
+            QTimer.singleShot(0, self._scroll_bottom)
 
     def _scroll_bottom(self):
         if self._current() and self.isVisible():

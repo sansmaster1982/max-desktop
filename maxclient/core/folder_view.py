@@ -6,6 +6,8 @@ needed by a predicate is three-valued and returned as unresolved, not false.
 from __future__ import annotations
 
 import copy
+import math
+from typing import NamedTuple
 
 from ..protocol.folder_contracts import (
     ALL_FOLDER, UNEVALUATED_FILTERS, UNEVALUATED_OPTIONS, folder_dto, int64,
@@ -13,6 +15,12 @@ from ..protocol.folder_contracts import (
 
 _TYPE_FILTERS = {2, 3, 4, 8, 9, 10}
 _REQUIRED_FILTERS = {0, 1, 5, 6, 7, 11, 12, 13}
+
+
+class RowBadge(NamedTuple):
+    count: int
+    marked: bool
+    muted: bool | None
 
 
 def _and(values):
@@ -54,23 +62,26 @@ def _properties(chat, raw, contacts, viewer_id, chat_settings, now_ms, folder):
     marked = raw.get('markedAsUnread', False if known else None)
     marked = marked if type(marked) is bool else None
     count = raw.get('newMessages')
-    if known and 'lastMessage' not in raw:
-        read = not marked if marked is not None else None
-    elif type(count) is int and count >= 0:
-        read = False if count else (not marked if marked is not None else None)
-    elif known and isinstance(raw.get('lastMessage'), dict):
-        # W.newMessages defaults to +marked with lastMessage, otherwise zero.
+    supplied = type(count) is int and count >= 0
+    if not supplied:
+        # A partial snapshot without a count cannot acknowledge a cached
+        # delivery. An explicit zero, including a read receipt, can.
+        count = chat.unread if type(chat.unread) is int and chat.unread > 0 else 0
+    if count or marked is True:
+        read = False
+    elif supplied or known and ('lastMessage' not in raw or isinstance(raw.get('lastMessage'), dict)):
         read = not marked if marked is not None else None
     else:
-        read = False if type(chat.unread) is int and chat.unread > 0 else None
+        read = None
     muted = None
     if chat_settings is not None:
         settings = _lookup(chat_settings, chat.id)
         dnd = settings.get('dontDisturbUntil', 0) if isinstance(settings, dict) else 0
-        if int64(dnd):
+        # CONFIG accepts finite floating-point timestamps as well as integers.
+        if int64(dnd) or type(dnd) is float and math.isfinite(dnd):
             if dnd in (0, -1):
                 muted = dnd == -1
-            elif int64(now_ms):
+            elif dnd > 0 and int64(now_ms):
                 muted = dnd > now_ms
     elif chat.server_fields and 'is_muted' in chat.server_fields and type(chat.is_muted) is bool:
         muted = chat.is_muted
@@ -105,7 +116,7 @@ def _properties(chat, raw, contacts, viewer_id, chat_settings, now_ms, folder):
             actual = subject.get('organizationIds', []) if isinstance(subject, dict) else None
             flags[13] = (bool(set(wanted) & set(actual)) if isinstance(wanted, list)
                          and isinstance(actual, list) and all(int64(value) for value in wanted + actual) else None)
-    return flags, read, muted
+    return flags, read, RowBadge(count, marked is True, muted)
 
 
 def build_folder_view(folder, chats, *, raw_chats=None, contacts=None, viewer_id=None,
@@ -134,8 +145,8 @@ def build_folder_view(folder, chats, *, raw_chats=None, contacts=None, viewer_id
             missing.append(identity)
     for chat in values:
         raw = _lookup(raw_chats, chat.id)
-        flags, read, muted = _properties(chat, raw, contacts, viewer_id, chat_settings, now_ms, folder)
-        properties[chat.id] = (read, muted)
+        flags, read, badge = _properties(chat, raw, contacts, viewer_id, chat_settings, now_ms, folder)
+        properties[chat.id] = (read, badge)
         if chat.id in selected:
             continue
         # Favorite insertion precedes viewer-list filtering in the actual model.
@@ -156,11 +167,11 @@ def build_folder_view(folder, chats, *, raw_chats=None, contacts=None, viewer_id
     unread = 0 if complete else None
     if unread is not None:
         for identity in selected:
-            read, muted = properties[identity]
+            read, badge = properties[identity]
             if folder['id'] == ALL_FOLDER:
-                if identity == 0 or read is True or muted is True:
+                if identity == 0 or read is True or badge.muted is True:
                     continue
-                if read is None or muted is None:
+                if read is None or badge.muted is None:
                     unread = None
                     break
             elif read is None:
@@ -178,6 +189,8 @@ def build_folder_view(folder, chats, *, raw_chats=None, contacts=None, viewer_id
     unsupported += [f'filters:{key}' for key in sorted(filters & UNEVALUATED_FILTERS)]
     unsupported += [f'options:{key}' for key in sorted(set(folder.get('options', [])) & UNEVALUATED_OPTIONS)]
     return {'folderId': folder['id'], 'title': folder['title'], 'chatIds': selected,
+            'rowBadges': {identity: properties[identity][1] for identity in selected}
+                         if folder['id'] == ALL_FOLDER else {},
             'unresolvedChatIds': unresolved, 'unavailableChatIds': missing, 'complete': complete,
             'unreadCount': unread, 'hidden': hidden, 'ignoredFilterIds': [14] if 14 in filters else [],
             'unsupportedFields': unsupported, 'widgets': copy.deepcopy(folder.get('widgets', [])),

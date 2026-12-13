@@ -10,11 +10,12 @@ import datetime
 from dataclasses import dataclass
 import math
 import os
+from threading import Event
 import weakref
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal, QSize, QEvent
-from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut, QTextCursor
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,15 +40,17 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.models import Attach, Chat, Message
-from ..core.service import MaxService
+from ..core.service import MEDIA_TARGET_CHANGED, MaxService
+from ..core.store import Store
 from ..core.config import Settings
 from ..core.i18n import normalize_language, tr
-from ..protocol.uploader import AttachKind
+from ..protocol.uploader import AttachKind, LOCAL_UPLOAD_ERRORS
 from ..protocol.client import (AuthenticatedSession, ConnectionState, MaxClient,
                                MaxError, MaxWriteNotStarted, MaxWriteOutcomeUnknown)
 from ..protocol.errors import MaxNotConnected, MaxTimeout
 from .async_runner import run_async
 from .theme import palette_for
+from .voice_bar import VoiceBar
 from .widgets.avatar import Avatar
 from .widgets.common import fmt_day_divider
 from .widgets.message_bubble import MessageBubble
@@ -102,14 +105,43 @@ def _bound_message_action(service, context, method, chat_id, args, kwargs):
         return _MessageActionFailure('unexpected')
 
 
+def _visible_history_rows(service, owner_id, chat_id, messages):
+    """A worker snapshot can reach Qt before the queued message-change event."""
+    store = getattr(service, 'store', None)
+    if not isinstance(store, Store):
+        return messages
+    return store.visible_history_rows(owner_id, chat_id, messages)
+
+
+def _sync_reply_previews(bubbles):
+    """Resolve quotes only within this rendered window, without fetching history."""
+    sources = {}
+    replies = []
+    for bubble in bubbles:
+        if not isValid(bubble):
+            continue
+        message = bubble.msg
+        if type(message.chat_id) is not int:
+            continue
+        if type(message.id) is int and message.status == 'sent':
+            key = (message.chat_id, message.id)
+            # A duplicate source is ambiguous. Never choose one by row order.
+            sources[key] = message if key not in sources else None
+        if bubble.reply_message_id is not None:
+            replies.append(bubble)
+    for bubble in replies:
+        bubble.set_reply_preview(sources.get((bubble.msg.chat_id, bubble.reply_message_id)))
+
+
 class ChatView(QWidget):
-    chat_touched = Signal(int)  # чат изменился — обновить ленту слева
+    chat_touched = Signal(object)  # chat IDs can exceed the 32-bit range of Qt's int
     call_requested = Signal(object, bool)
     info_requested = Signal(object)
     file_save_requested = Signal(object)  # Bound descriptor, never a guessed URL.
     file_scope_closed = Signal(object)
     # Worker hint: chat ID (64-bit, so not Signal(int)), captured history binding.
-    _pending_text_stored = Signal(object, object)
+    _pending_text_stored = Signal(object, object, object)
+    local_day_changed = Signal()
 
     def __init__(self, service: MaxService, settings: Settings) -> None:
         super().__init__()
@@ -119,6 +151,8 @@ class ChatView(QWidget):
         self._metadata_owner = None
         self._history_generation = 0
         self._history_cache_revision = 0
+        self._history_request_session = None
+        self._deferred_reconnect = False
         self._history_target = None
         self._history_target_pending = False
         self._pending_target_changes = {}
@@ -128,10 +162,14 @@ class ChatView(QWidget):
         self._change_scroll_timer.timeout.connect(self._restore_change_scroll)
         self._spotlight_id = None
         self._recorder = None
+        self._voice_target = None
+        self._pending_playback = None
         self._rows: list[dict] = []  # [{key, msg, bubble, divider, day}] — для инкрем. рендера
         self._search_matches: list[int] = []
         self._search_index = -1
         self._drafts: dict[int, str] = {}
+        self._draft_owner = None
+        self._text_attempts: dict[int, Event] = {}
         self._reply_targets: dict[int, Message] = {}
         self._reply_target: Optional[Message] = None
         self._file_context = None
@@ -154,6 +192,12 @@ class ChatView(QWidget):
         self.show_placeholder()
         from .read_receipts import VisibleReadReceipts
         self.read_receipts = VisibleReadReceipts(self)
+        self._calendar_timer = QTimer(self)
+        self._calendar_timer.setSingleShot(True)
+        self._calendar_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._calendar_timer.timeout.connect(self._refresh_local_day)
+        self._local_day = datetime.datetime.now().date()
+        self._refresh_local_day()
         self.destroyed.connect(lambda: self.close_file_scope())
 
     # ───────────────────────── layout ─────────────────────────
@@ -189,6 +233,10 @@ class ChatView(QWidget):
             target.setAccessibleDescription('Открыть информацию о собеседнике или чате')
             target.installEventFilter(self)
         h.addLayout(title_col, 1)
+        self.latest_button = self._header_button('latest', 'К последним сообщениям')
+        self.latest_button.hide()
+        self.latest_button.clicked.connect(self._jump_to_latest)
+        h.addWidget(self.latest_button)
         self.call_button = self._header_button('phone', 'Голосовые звонки пока недоступны')
         self.video_button = self._header_button('video', 'Видеозвонки пока недоступны')
         self.call_button.setEnabled(False)
@@ -243,6 +291,7 @@ class ChatView(QWidget):
         self.reply_label.setWordWrap(True)
         reply_layout.addWidget(self.reply_label, 1)
         cancel_reply = self._header_button('close', 'Отменить ответ')
+        self.cancel_reply = cancel_reply
         cancel_reply.clicked.connect(lambda: self._set_reply_target(None))
         reply_layout.addWidget(cancel_reply)
         self.reply_bar.hide()
@@ -287,7 +336,13 @@ class ChatView(QWidget):
             button.setAccessibleName(label)
 
         root.addWidget(self.input_bar)
+        self.voice_bar = VoiceBar(self.settings)
+        self.voice_bar.cancel_requested.connect(self._cancel_voice)
+        self.voice_bar.pause_requested.connect(self._pause_voice)
+        self.voice_bar.send_requested.connect(self._send_voice)
+        root.addWidget(self.voice_bar)
         self._set_composer_visible(False)
+        self._translate_composer(self._message_action_language())
 
     def _header_button(self, icon: str, label: str) -> QPushButton:
         button = QPushButton()
@@ -326,9 +381,11 @@ class ChatView(QWidget):
         self.search_result.setText(f'{self._search_index + 1} / {len(self._search_matches)}')
 
     def _set_composer_visible(self, visible: bool) -> None:
-        self.input_bar.setVisible(visible)
+        active = self._voice_target is not None
+        self.input_bar.setVisible(visible and not active)
+        self.voice_bar.setVisible(visible and active)
         self.header.setVisible(visible)
-        self.reply_bar.setVisible(visible and self._reply_target is not None)
+        self.reply_bar.setVisible(visible and not active and self._reply_target is not None)
         if not visible:
             self.search_button.setChecked(False)
             self.search_bar.hide()
@@ -336,7 +393,13 @@ class ChatView(QWidget):
     # ───────────────────────── open / render ─────────────────────────
 
     def show_placeholder(self) -> None:
+        self._cancel_voice()
+        if self.chat is not None:
+            self._drafts[self.chat.id] = self.input.toPlainText()
+        self.latest_button.hide()
         self._cancel_change_scroll()
+        self._history_request_session = None
+        self._deferred_reconnect = False
         self.close_file_scope()
         self._history_generation += 1
         self._history_target = None
@@ -375,19 +438,34 @@ class ChatView(QWidget):
                 return True
         return super().eventFilter(watched, event)
 
+    def _jump_to_latest(self):
+        if self._history_target is not None and self.chat_metadata_binding() is not None:
+            self.open_chat(self.chat)
+
     def open_chat(self, chat: Chat, *, message_id=None, time_ms=None) -> None:
         """Open latest history, or an explicit source-timestamp message window."""
+        self._cancel_voice()
         self._cancel_change_scroll()
+        self._history_request_session = None
+        self._deferred_reconnect = False
         self._history_target_pending = False
         self._pending_target_changes = {}
         self.close_file_scope()
-        same = self.chat is not None and self.chat.id == chat.id
-        if not same and self.chat is not None:
+        client, owner = getattr(self.service, 'client', None), getattr(self.service, 'my_id', None)
+        changed = (self._draft_owner is not None and
+                   (client is not self._draft_owner[0] or owner != self._draft_owner[1]))
+        self._draft_owner = (client, owner)
+        same = not changed and self.chat is not None and self.chat.id == chat.id
+        if changed:
+            self._drafts.clear()
+            self._reply_targets.clear()
+            self._text_attempts.clear()
+        elif not same and self.chat is not None:
             self._drafts[self.chat.id] = self.input.toPlainText()
         self.chat = chat
         # Metadata may follow a same-owner reconnect, but must not relabel an
         # old owner's body using the replacement account's coincident chat ID.
-        self._metadata_owner = (getattr(self.service, 'client', None), getattr(self.service, 'my_id', None))
+        self._metadata_owner = self._draft_owner
         try:
             self._file_context = self.service.timeline_file_context(chat.id)
         except (AttributeError, ValueError):
@@ -395,22 +473,24 @@ class ChatView(QWidget):
         self._history_generation += 1
         generation = self._history_generation
         target_requested = message_id is not None or time_ms is not None
+        leaving_target = self._history_target is not None and not target_requested
         self._history_target = (chat.id, generation, message_id) if target_requested else None
+        self.latest_button.setVisible(target_requested)
         self._spotlight_id = None
         self._refresh_spotlight()
         self.update_call_availability()
         if not same:
             self.input.setPlainText(self._drafts.get(chat.id, ''))
-            self._set_reply_target(self._reply_targets.get(chat.id))
+            reply = self._reply_targets.get(chat.id)
+            self._set_reply_target(reply if reply is not None and self._message_survives(reply) else None)
         self._set_composer_visible(True)
-        self.h_avatar.set_identity(chat.display, chat.id)
-        self.h_avatar.set_photo(chat.avatar_url)
+        self.h_avatar.set_chat(chat)
         self.h_title.setText(chat.display)
         self.h_sub.setText("Обновление сообщений…")
         self.input.setFocus()
-        if not same or target_requested:
+        if not same or target_requested or leaving_target:
             self.history_search.clear()
-        if not same:
+        if not same or leaving_target:
             # Смена чата — полный рендер из кэша (мгновенно).
             self._full_render(self.service.local_history(chat.id))
         else:
@@ -418,6 +498,7 @@ class ChatView(QWidget):
             # Replace old popup bindings before an asynchronous history reply.
             for index, row in enumerate(list(self._rows)):
                 self._replace_row(index, row['msg'])
+            self._refresh_quotes()
         chat_id = chat.id
         context = self._capture_history_context()
         if context is not None and not self._history_context_current(context):
@@ -431,6 +512,7 @@ class ChatView(QWidget):
                 return
             self.h_sub.setText('Загрузка найденного сообщения…')
             self._history_target_pending = True
+            self._history_request_session = context[1] if context is not None else None
             # Actual public target-open path uses from:message.time. Its normal
             # window is backward15/forward30; do not substitute ID/now/latest.
             run_async(
@@ -442,12 +524,73 @@ class ChatView(QWidget):
                     chat_id, generation, context, target=True),
             )
             return
+        self._request_latest(chat_id, generation, context)
+
+    def _request_latest(self, chat_id, generation, context, *, recovery=False):
+        self._history_request_session = context[1] if context is not None else None
         reload_revision = self._history_cache_revision
+        options = {'expected_session': context[1]} if recovery else {}
         run_async(
-            self.service.open_chat, chat.id,
-            on_done=lambda messages: self._on_history(chat_id, generation, messages, context, reload_revision),
+            self.service.open_chat, chat_id, **options,
+            on_done=lambda messages: self._on_history(
+                chat_id, generation, messages, context, reload_revision, recovery=recovery),
             on_error=lambda _error: self._on_history_error(chat_id, generation, context),
         )
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._refresh_local_day()
+        if self._deferred_reconnect:
+            self.refresh_after_reconnect()
+
+    def _refresh_local_day(self):
+        """Refresh only calendar labels, including after sleep or a clock change."""
+        now = datetime.datetime.now()
+        changed = self._local_day != now.date()
+        if changed or not self._calendar_timer.isActive():
+            elapsed = ((now.hour * 60 + now.minute) * 60 + now.second) * 1000
+            remaining = 86_400_000 - elapsed - now.microsecond // 1000
+            self._calendar_timer.start(min(60_000, remaining + 10))
+        if changed:
+            self._local_day = now.date()
+            self._sync_change_dividers()
+            self.local_day_changed.emit()
+
+    def refresh_after_reconnect(self):
+        """Catch up once per confirmed session, without reopening the composer."""
+        self._deferred_reconnect = False
+        binding = self.chat_metadata_binding()
+        if binding is None or binding[2] is None:
+            return
+        chat_id, generation, context = binding
+        if context[1] is self._history_request_session:
+            return
+        if self._history_target_pending:
+            # The old session's callbacks can no longer finish this request.
+            self._on_history_error(chat_id, generation, context, target=True)
+        if not self.isVisible():
+            self._deferred_reconnect = True
+            return
+        # Existing attachment buttons capture their file scope when built.
+        # Only rows with attachments need new handlers on the new connection.
+        if not self.file_context_current(self._file_context):
+            self.close_file_scope()
+            try:
+                self._file_context = self.service.timeline_file_context(chat_id)
+            except (AttributeError, ValueError):
+                self._file_context = None
+            if not self.chat_metadata_binding_current(binding):
+                self.close_file_scope()
+                return
+            for index, row in enumerate(self._rows):
+                if row['msg'].display_attaches:
+                    self._replace_row(index, row['msg'])
+            self._refresh_quotes()
+        if self._history_target is not None:
+            # Restore local controls only. Never replace a search window with latest.
+            return
+        self.h_sub.setText("Обновление сообщений…")
+        self._request_latest(chat_id, generation, context, recovery=True)
 
     def _capture_history_context(self):
         client = getattr(self.service, 'client', None)
@@ -494,14 +637,20 @@ class ChatView(QWidget):
         return True
 
     def refresh_chat_metadata(self, chat, binding):
-        """Refresh only header metadata; preserve history, composer and scope."""
+        """Refresh header and receipt labels without replacing timeline rows."""
         if (not isinstance(chat, Chat) or not self.chat_metadata_binding_current(binding)
                 or chat.id != binding[0] or not isValid(self.h_title) or not isValid(self.h_avatar)):
             return False
+        previous = self.chat
         self.chat = chat
+        if (previous.peer_read_mark != chat.peer_read_mark or previous.peer_user_id != chat.peer_user_id
+                or previous.chat_type != chat.chat_type or previous.is_group != chat.is_group
+                or previous.is_channel != chat.is_channel):
+            for row in self._rows:
+                if row['msg'].outgoing and isValid(row['bubble']):
+                    row['bubble'].set_peer_read(chat.read_by_peer(row['msg'], self._metadata_owner[1]))
         self.h_title.setText(chat.display)
-        self.h_avatar.set_identity(chat.display, chat.id)
-        self.h_avatar.set_photo(chat.avatar_url)
+        self.h_avatar.set_chat(chat)
         self.update_call_availability()
         self.read_receipts.schedule()
         return True
@@ -518,6 +667,13 @@ class ChatView(QWidget):
             # owner-bound cache changed while this window waited in Qt's queue.
             messages = [self._pending_target_changes.get(message.id, message) for message in messages]
             messages = [message for message in messages if message is not None and message.status != 'removed']
+        try:
+            messages = _visible_history_rows(self.service, self._metadata_owner[1], chat_id, messages)
+        except ValueError:
+            self._on_history_error(chat_id, generation, context, target=True)
+            return
+        if not self._history_current(chat_id, generation, context):
+            return
         self._history_target_pending = False
         self._pending_target_changes = {}
         self._cancel_change_scroll()
@@ -578,10 +734,11 @@ class ChatView(QWidget):
             self.call_requested.emit(self.chat, is_video)
 
     def _on_history(self, chat_id: int, generation: int, messages: list[Message], context=None,
-                    reload_revision=None) -> None:
+                    reload_revision=None, *, recovery=False) -> None:
         if not self._history_current(chat_id, generation, context):
             return
-        if reload_revision is not None and reload_revision != self._history_cache_revision:
+        cache_changed = reload_revision is not None and reload_revision != self._history_cache_revision
+        if cache_changed:
             # A push/send reload has already rendered a newer local state while
             # this latest-history result waited in Qt's queue. The read merges
             # into the store; present its current state rather than its old list.
@@ -592,7 +749,20 @@ class ChatView(QWidget):
                     or message.chat_id != chat_id for message in messages)):
                 self._on_history_error(chat_id, generation, context)
                 return
-        self._set_messages(messages)
+        try:
+            messages = _visible_history_rows(self.service, self._metadata_owner[1], chat_id, messages)
+        except ValueError:
+            self._on_history_error(chat_id, generation, context)
+            return
+        if not self._history_current(chat_id, generation, context):
+            return
+        if recovery or cache_changed:
+            binding = (chat_id, generation, context)
+            if not self.chat_metadata_binding_current(binding):
+                return
+            self._set_messages(messages, position_binding=binding)
+        else:
+            self._set_messages(messages)
         self.h_sub.setText("Сообщения обновлены")
         self.chat_touched.emit(self.chat.id)
 
@@ -605,11 +775,14 @@ class ChatView(QWidget):
         # Preserve the current cache. A failed refresh is not an empty history.
         self.h_sub.setText('Не удалось загрузить найденное сообщение' if target else 'Не удалось обновить сообщения')
 
-    def reload(self) -> None:
+    def reload(self, *, preserve_position=False) -> None:
         if self.chat is not None:
+            binding = self.chat_metadata_binding() if preserve_position else None
             messages = self.service.local_history(self.chat.id)
+            if preserve_position and not self.chat_metadata_binding_current(binding):
+                return
             self._history_cache_revision += 1
-            self._set_messages(messages)
+            self._set_messages(messages, position_binding=binding)
 
     def message_change_binding(self, chat_id):
         context = self._capture_history_context()
@@ -648,23 +821,8 @@ class ChatView(QWidget):
         affected = [index for index, row in enumerate(self._rows) if row['msg'].id in changes]
         if not affected:
             return True
-        scroll_state = self._change_scroll_pending
-        if scroll_state is not None and not self._change_current(scroll_state['event'], scroll_state['binding']):
-            scroll_state = None
-        if scroll_state is None:
-            anchors = []
-            for row in self._rows:
-                if isValid(row['bubble']):
-                    y = row['bubble'].mapTo(self.scroll.viewport(), row['bubble'].rect().topLeft()).y()
-                    if y + row['bubble'].height() > 0:
-                        anchors.append((row['key'], y))
-            scroll_state = {'event': event, 'binding': binding, 'anchors': anchors,
-                            'value': self.scroll.verticalScrollBar().value()}
-        selected_key = None
-        if 0 <= self._search_index < len(self._search_matches):
-            index = self._search_matches[self._search_index]
-            if 0 <= index < len(self._rows):
-                selected_key = self._rows[index]['key']
+        scroll_state = self._capture_change_scroll(event, binding)
+        selected_key = self._selected_search_key()
         previous_search_index = self._search_index
         for index in reversed(affected):
             row = self._rows[index]
@@ -679,6 +837,7 @@ class ChatView(QWidget):
             else:
                 self._replace_row(index, message)
         self._sync_change_dividers()
+        self._refresh_quotes()
         if self._spotlight_id is not None and not any(row['msg'].id == self._spotlight_id for row in self._rows):
             self._spotlight_id = None
             if self._history_target is not None and not self._history_target_pending:
@@ -701,11 +860,20 @@ class ChatView(QWidget):
                 divider.deleteLater()
                 row['divider'] = None
             if wanted and row['divider'] is None:
-                divider = _DayDivider(fmt_day_divider(row['msg'].time_ms))
+                divider = _DayDivider(row['msg'].time_ms)
                 self.msg_layout.insertWidget(self.msg_layout.indexOf(row['bubble']), divider)
                 row['divider'] = divider
+            elif wanted:
+                divider.refresh_date()
             row['day'] = day
             previous = day
+
+    def _selected_search_key(self):
+        if 0 <= self._search_index < len(self._search_matches):
+            index = self._search_matches[self._search_index]
+            if 0 <= index < len(self._rows):
+                return self._rows[index]['key']
+        return None
 
     def _search_after_change(self, selected_key, previous_index):
         query = self.history_search.text().strip().casefold()
@@ -720,6 +888,24 @@ class ChatView(QWidget):
                                   f'{self._search_index + 1} / {len(self._search_matches)}' if self._search_matches
                                   else 'Найдено: 0')
 
+    def _scroll_state_current(self, state):
+        if state['event'] is None:
+            return self.chat_metadata_binding_current(state['binding'])
+        return self._change_current(state['event'], state['binding'])
+
+    def _capture_change_scroll(self, event, binding):
+        pending = self._change_scroll_pending
+        if pending is not None and self._scroll_state_current(pending):
+            return pending
+        anchors = []
+        for row in self._rows:
+            if isValid(row['bubble']):
+                y = row['bubble'].mapTo(self.scroll.viewport(), row['bubble'].rect().topLeft()).y()
+                if y + row['bubble'].height() > 0:
+                    anchors.append((row['key'], y))
+        return {'event': event, 'binding': binding, 'anchors': anchors,
+                'value': self.scroll.verticalScrollBar().value()}
+
     def _cancel_change_scroll(self):
         self._change_scroll_pending = None
         if isValid(self._change_scroll_timer):
@@ -727,7 +913,7 @@ class ChatView(QWidget):
 
     def _restore_change_scroll(self):
         state, self._change_scroll_pending = self._change_scroll_pending, None
-        if state is None or not self._change_current(state['event'], state['binding']):
+        if state is None or not self._scroll_state_current(state):
             return
         self.msg_layout.activate()
         bar = self.scroll.verticalScrollBar()
@@ -741,6 +927,7 @@ class ChatView(QWidget):
 
     def apply_appearance(self) -> None:
         """Restyle existing local rows without refetching history or drafts."""
+        self.voice_bar.refresh()
         self.container.set_appearance(self.settings.theme, self.settings.chat_theme)
         color = palette_for(self.settings.theme).text_dim
         self.attach_btn.setIcon(line_icon('attach', color))
@@ -752,6 +939,10 @@ class ChatView(QWidget):
                 button.setIcon(line_icon(icon, color, 24))
         for index, row in enumerate(list(self._rows)):
             self._replace_row(index, row['msg'])
+        self._refresh_quotes()
+
+    def _refresh_quotes(self):
+        _sync_reply_previews(row['bubble'] for row in self._rows)
 
     # ── инкрементальный рендер: не сносим всю ленту на каждый push/отправку ──
 
@@ -763,7 +954,18 @@ class ChatView(QWidget):
             return "s" + str(m.id)
         return "t" + str(m.time_ms)
 
-    def _set_messages(self, messages: list[Message]) -> None:
+    def _set_messages(self, messages: list[Message], *, position_binding=None) -> None:
+        self._refresh_local_day()
+        if self._reply_target is not None and not self._message_survives(self._reply_target):
+            self._set_reply_target(None)
+        scroll_state = None
+        if position_binding is not None:
+            selected_key, search_index = self._selected_search_key(), self._search_index
+            bar = self.scroll.verticalScrollBar()
+            if bar.value() < bar.maximum():
+                # A push can evict the oldest cached row and force a full render.
+                # Keep the same message in view, even just above the bottom.
+                scroll_state = self._capture_change_scroll(None, position_binding)
         # A server-removed row stays cached but is never shown, as in a live change.
         messages = [m for m in messages if m.status != 'removed']
         old_keys = [r["key"] for r in self._rows]
@@ -771,27 +973,44 @@ class ChatView(QWidget):
         # Общий случай: старое — префикс нового (дописали в конец) ± смена статуса.
         if old_keys and new_keys[: len(old_keys)] == old_keys:
             bar = self.scroll.verticalScrollBar()
-            was_bottom = bar.maximum() - bar.value() < 140
+            distance_to_end = bar.maximum() - bar.value()
+            replaced = False
+            day_moved = False
             for i, r in enumerate(self._rows):
                 if messages[i] != r["msg"]:
+                    day_moved |= r["day"] != _day_key(messages[i].time_ms)
                     self._replace_row(i, messages[i])
+                    replaced = True
+            if day_moved:
+                self._sync_change_dividers()
             appended = False
             for m in messages[len(self._rows):]:
                 self._append_row(m)
                 appended = True
-            if appended and was_bottom:
+            self._refresh_quotes()
+            # History can add quotes to existing rows without appending an ID.
+            # Follow the new bottom only if the user was already at the end.
+            if scroll_state is None and ((appended and distance_to_end < 140) or (replaced and distance_to_end == 0)):
                 QTimer.singleShot(0, self._scroll_to_bottom)
         else:
-            self._full_render(messages)
-        self._find_messages()
+            self._full_render(messages, follow_end=scroll_state is None)
+        if position_binding is None:
+            self._find_messages()
+        else:
+            self._search_after_change(selected_key, search_index)
+            if scroll_state is not None:
+                self._change_scroll_pending = scroll_state
+                self._change_scroll_timer.start(0)
         self.read_receipts.schedule()
 
-    def _full_render(self, messages: list[Message]) -> None:
+    def _full_render(self, messages: list[Message], *, follow_end=True) -> None:
         self._clear_all()
         for m in messages:
             if m.status != 'removed':
                 self._append_row(m)
-        QTimer.singleShot(0, self._scroll_to_bottom)
+        self._refresh_quotes()
+        if follow_end:
+            QTimer.singleShot(0, self._scroll_to_bottom)
         receipts = getattr(self, 'read_receipts', None)
         if receipts is not None:
             receipts.schedule()
@@ -802,13 +1021,17 @@ class ChatView(QWidget):
             m, self.settings.accent, palette_for(self.settings.theme),
             on_open_media=self._open_media, on_play_voice=self._play_voice,
             on_reaction=self._react_to,
+            on_file_menu=self._file_message_menu,
             on_open_app=lambda message, index, row, button, owner=context:
                 self._miniapps.open(message, index, row, button, owner),
             font_scale=self.settings.chat_font_scale,
             chat_preset=self.settings.chat_theme,
             file_actions=self._file_actions_for(m),
+            voice_unplayed=self._unplayed_voice_indices(m),
             language=self._message_action_language(),
         )
+        if m.outgoing and self.chat is not None and self._metadata_owner is not None:
+            bubble.set_peer_read(self.chat.read_by_peer(m, self._metadata_owner[1]))
         bubble.file_action_requested.connect(
             lambda action, message, index, owner=context, widget=bubble:
                 self._file_action(action, message, index, owner, widget))
@@ -897,8 +1120,16 @@ class ChatView(QWidget):
                 return
 
     def closeEvent(self, event):  # noqa: N802
+        self._cancel_voice()
         self.close_file_scope()
         super().closeEvent(event)
+
+    def hideEvent(self, event):  # noqa: N802
+        self._pending_playback = None
+        # Don't leave the mic running behind another page or in the tray.
+        if self._voice_target is not None:
+            self._cancel_voice()
+        super().hideEvent(event)
 
     def _message_action_language(self):
         language = getattr(self.settings, 'ui_language', 'ru')
@@ -907,11 +1138,28 @@ class ChatView(QWidget):
     def _message_tr(self, source):
         return tr(source, self._message_action_language())
 
+    def _translate_composer(self, language):
+        self.voice_bar.refresh(language)
+        self._update_reply_label(language)
+        self.input.setPlaceholderText(tr('Написать сообщение…', language))
+        self.history_search.setPlaceholderText(tr('Поиск в загруженных сообщениях', language))
+        self.next_match.setText(tr('Далее', language))
+        for button, source in (
+                (self.latest_button, 'К последним сообщениям'),
+                (self.search_button, 'Найти в загруженных сообщениях'),
+                (self.cancel_reply, 'Отменить ответ'),
+                (self.attach_btn, 'Прикрепить фото, видео или файл'),
+                (self.voice_btn, 'Записать голосовое сообщение'),
+                (self.send_btn, 'Отправить')):
+            button.setToolTip(tr(source, language))
+            button.setAccessibleName(tr(source, language))
+
     def retranslate_media(self, language=None):
         """Relabel existing media controls without rebuilding or fetching."""
         if not isValid(self):
             return
         language = self._message_action_language() if language is None else language
+        self._translate_composer(language)
         photos = getattr(self, '_photos', None)
         if photos is not None and isValid(photos):
             photos.retranslate(language)
@@ -932,7 +1180,19 @@ class ChatView(QWidget):
             if isValid(dialog):
                 update()
 
-    def _message_menu(self, msg: Message) -> QMenu:
+    def _file_message_menu(self, bubble, index, position):
+        """Right-click acts on the whole message as well as the selected file."""
+        if not isValid(bubble) or not any(r['bubble'] is bubble for r in self._rows):
+            return
+        menu = self._message_menu(bubble.msg, file_target=(bubble, index))
+        try:
+            if not menu.isEmpty():
+                menu.exec(position)
+        finally:
+            if isValid(menu):
+                menu.deleteLater()
+
+    def _message_menu(self, msg: Message, *, file_target=None) -> QMenu:
         menu = QMenu(self)
         self._message_action_menus.add(menu)
         binding = self.chat_metadata_binding()
@@ -940,8 +1200,19 @@ class ChatView(QWidget):
         def current():
             return (isValid(self) and generation == self._message_menu_generation
                     and language == self._message_action_language()
-                    and self._local_message_action_current(msg, binding))
+                    and (file_target is None or (isValid(file_target[0])
+                         and file_target[0]._file_current(file_target[1])
+                         and any(r['bubble'] is file_target[0] and r['msg'] is msg for r in self._rows)))
+                    and self._local_message_action_current(msg, binding) and self._message_survives(msg))
         menu._message_action_current = current
+        if file_target is not None:
+            bubble, index = file_target
+            for action, label in (('save', 'Сохранить файл'), ('copy_name', 'Копировать имя файла')):
+                if bubble._file_allowed(action, index):
+                    menu.addAction(self._message_tr(label), lambda checked=False, name=action:
+                                   bubble._request_file(name, index) if current() else None)
+            if not menu.isEmpty() and (msg.display_text or type(msg.id) is int and msg.id > 0):
+                menu.addSeparator()
         if msg.display_text:
             menu.addAction(self._message_tr('Копировать текст'), lambda: self._copy_message(msg)
                            if current() else None)
@@ -998,8 +1269,12 @@ class ChatView(QWidget):
                 self._reply_targets.pop(self.chat.id, None)
             else:
                 self._reply_targets[self.chat.id] = msg
-        self.reply_label.setText('Ответ на сообщение\n' + (msg.preview[:180] if msg else ''))
+        self._update_reply_label(self._message_action_language())
         self.reply_bar.setVisible(msg is not None and self.chat is not None)
+
+    def _update_reply_label(self, language):
+        msg = self._reply_target
+        self.reply_label.setText(tr('Ответ на сообщение', language) + '\n' + msg.preview[:180] if msg else '')
 
     def _reply_to(self, msg: Message) -> None:
         if self.chat is None or self.chat.id != msg.chat_id:
@@ -1024,6 +1299,14 @@ class ChatView(QWidget):
                 self._reply_to(msg)
                 return
 
+    def _message_survives(self, msg):
+        if self._metadata_owner is None:
+            return False
+        try:
+            return bool(_visible_history_rows(self.service, self._metadata_owner[1], msg.chat_id, [msg]))
+        except ValueError:
+            return False
+
     def _local_message_action_current(self, msg, binding):
         return (isValid(self) and isinstance(msg, Message) and binding is not None
                 and self.chat_metadata_binding_current(binding) and binding[0] == msg.chat_id)
@@ -1040,7 +1323,8 @@ class ChatView(QWidget):
             return False
 
     def _run_message_action(self, method, msg, binding, *args, affected_chat_id=None, **kwargs) -> None:
-        if not self._message_action_current(msg, binding) or self._message_action_request is not None:
+        if (not self._message_action_current(msg, binding) or self._message_action_request is not None
+                or not self._message_survives(msg)):
             return
         request = self._message_action_request = object()
         context = binding[2][1]
@@ -1053,6 +1337,9 @@ class ChatView(QWidget):
             if isinstance(result, _MessageActionFailure):
                 title, text = _MESSAGE_ACTION_FAILURE_TEXT.get(result.kind, _MESSAGE_ACTION_FAILURE_TEXT['unexpected'])
                 QMessageBox.warning(self, self._message_tr(title), self._message_tr(text))
+            elif self._history_target is not None and method == getattr(self.service, 'delete_messages', None):
+                # Only the confirmed IDs change. Reloading latest would discard a search window.
+                self.chat_touched.emit(msg.chat_id)
             else:
                 self._after_send(msg.chat_id if affected_chat_id is None else affected_chat_id)
         try:
@@ -1167,7 +1454,7 @@ class ChatView(QWidget):
         day = _day_key(m.time_ms)
         divider = None
         if day != prev_day:
-            divider = _DayDivider(fmt_day_divider(m.time_ms))
+            divider = _DayDivider(m.time_ms)
             self.msg_layout.insertWidget(self.msg_layout.count() - 1, divider)
         bubble = self._make_bubble(m)
         self.msg_layout.insertWidget(self.msg_layout.count() - 1, bubble)
@@ -1211,6 +1498,36 @@ class ChatView(QWidget):
 
     # ───────────────────────── sending ─────────────────────────
 
+    def _restore_unsent_text(self, chat_id, draft, reply, binding):
+        """A failure before local storage may restore only an empty composer."""
+        if binding is not None:
+            client, _, owner = binding
+            context = getattr(client, 'authenticated_session', None)
+            if (self._draft_owner is None or self._draft_owner[0] is not client
+                    or self._draft_owner[1] != owner or type(owner) is not int
+                    or getattr(self.service, 'client', None) is not client
+                    or self.service.my_id != owner
+                    or getattr(getattr(self.service, 'store', None), 'cache_owner', owner) != owner
+                    or (context is not None and getattr(context, 'owner_id', None) != owner)):
+                return
+        active = self.chat is not None and self.chat.id == chat_id
+        if active:
+            if self.input.toPlainText() or self._reply_target is not None:
+                return
+        elif self._drafts.get(chat_id) or chat_id in self._reply_targets:
+            return
+        # Inactive drafts are checked against current history when the chat reopens.
+        if reply is not None and (reply.chat_id != chat_id or (active and not self._message_survives(reply))):
+            reply = None
+        if active:
+            self.input.setPlainText(draft)
+            self.input.moveCursor(QTextCursor.MoveOperation.End)
+            self._set_reply_target(reply)
+        else:
+            self._drafts[chat_id] = draft
+            if reply is not None:
+                self._reply_targets[chat_id] = reply
+
     def _send_text(self) -> None:
         if self.chat is None:
             return
@@ -1218,7 +1535,8 @@ class ChatView(QWidget):
         if selected is None:
             return
         binding = selected[2]
-        text = self.input.toPlainText().strip()
+        draft = self.input.toPlainText()
+        text = draft.strip()
         if not text:
             return
         self.input.clear()
@@ -1230,27 +1548,67 @@ class ChatView(QWidget):
                         if reply is not None else (self.service.send_text, (chat_id, text)))
         options = {'context': binding[1]} if binding is not None else {}
         hint = self._pending_text_stored
-        options['on_pending'] = lambda: hint.emit(chat_id, binding)
+        origin = self._history_target
+        stored = Event()
+        self._text_attempts[chat_id] = stored
+
+        def pending():
+            # The worker can finish before Qt delivers the queued display hint.
+            stored.set()
+            hint.emit(chat_id, binding, origin)
 
         def complete(message=None, error=None):
             if not isValid(self):
                 return
+            if self._text_attempts.get(chat_id) is stored:
+                del self._text_attempts[chat_id]
+                if error is not None and message is None and not stored.is_set():
+                    self._restore_unsent_text(chat_id, draft, reply, binding)
             if self._history_context_current(binding):
+                if message is not None:
+                    self._resume_after_send(chat_id, origin)
                 self._on_sent(chat_id, message, error)
             elif self._same_account_chat(chat_id, binding):
-                self.reload()  # Same account after a reconnect: show the stored final state.
+                if message is not None:
+                    self._resume_after_send(chat_id, origin)
+                if self._history_target is None:
+                    self.reload()  # Same account after a reconnect: show the stored final state.
 
-        run_async(
-            method, *args, **options,
-            on_done=complete,
-            on_error=lambda error: complete(error=error),
-        )
+        try:
+            run_async(
+                method, *args, on_pending=pending, **options,
+                on_done=complete,
+                on_error=lambda error: complete(error=error),
+            )
+        except RuntimeError:
+            complete(error=self._message_tr('Сообщение не отправлено'))
 
-    def _show_stored_pending(self, chat_id, binding):
+    def _resume_after_send(self, chat_id, origin):
+        """Only the send started in this very search window may replace it."""
+        if (origin is None or origin != self._history_target or self.chat is None
+                or self.chat.id != chat_id or self.chat_metadata_binding() is None):
+            return
+        self._cancel_change_scroll()
+        self._history_generation += 1  # Reject late target history and scroll callbacks.
+        self._history_target = None
+        self._history_target_pending = False
+        self._pending_target_changes = {}
+        self._spotlight_id = None
+        self._deferred_reconnect = False
+        self.latest_button.hide()
+        self.history_search.clear()
+        self.h_sub.setText(self._message_tr('Последние сообщения'))
+        # The calling pending/completion handler reloads the cache synchronously.
+        self._refresh_spotlight()
+        QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def _show_stored_pending(self, chat_id, binding, origin=None):
         """Show the stored local row while the send still waits for MAX."""
         if (isValid(self) and self.chat is not None and self.chat.id == chat_id
                 and self._history_context_current(binding)):
-            self.reload()
+            self._resume_after_send(chat_id, origin)
+            if self._history_target is None:
+                self.reload()
 
     def _same_account_chat(self, chat_id, binding):
         owner = binding[2] if isinstance(binding, tuple) and len(binding) == 3 else None
@@ -1260,7 +1618,7 @@ class ChatView(QWidget):
                 and getattr(getattr(self.service, 'store', None), 'cache_owner', owner) == owner)
 
     def _after_send(self, chat_id: int) -> None:
-        if self.chat and self.chat.id == chat_id:
+        if self.chat and self.chat.id == chat_id and self._history_target is None:
             self.reload()
         self.chat_touched.emit(chat_id)
 
@@ -1270,30 +1628,45 @@ class ChatView(QWidget):
         if reason:
             # An unknown write may have been delivered; never call it unsent.
             unknown = err is None and msg.status == 'unknown'
-            QMessageBox.warning(self, self._message_tr('Отправка не подтверждена') if unknown
-                                else "Сообщение не отправлено", str(reason))
+            if (err is None and getattr(msg, 'attaches', None) and isinstance(reason, str)
+                    and (reason in LOCAL_UPLOAD_ERRORS or reason == MEDIA_TARGET_CHANGED)):
+                reason = self._message_tr(reason)
+            title = 'Отправка не подтверждена' if unknown else 'Сообщение не отправлено'
+            QMessageBox.warning(self, self._message_tr(title), str(reason))
 
     def _attach_menu(self) -> None:
         if self.chat is None:
             return
         menu = QMenu(self)
-        menu.addAction("🖼  Фото", lambda: self._pick_and_send(
-            AttachKind.PHOTO, "Изображения (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"))
-        menu.addAction("🎬  Видео", lambda: self._pick_and_send(
-            AttachKind.VIDEO, "Видео (*.mp4 *.mov *.mkv *.avi *.webm)"))
-        menu.addAction("📎  Файл", lambda: self._pick_and_send(AttachKind.FILE, "Все файлы (*.*)"))
+        menu.addAction("🖼  " + self._message_tr("Фото"), lambda: self._pick_and_send(
+            AttachKind.PHOTO, self._message_tr("Изображения") + " (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"))
+        menu.addAction("🎬  " + self._message_tr("Видео"), lambda: self._pick_and_send(
+            AttachKind.VIDEO, self._message_tr("Видео") + " (*.mp4 *.mov *.mkv *.avi *.webm)"))
+        menu.addAction("📎  " + self._message_tr("Файл"), lambda: self._pick_and_send(
+            AttachKind.FILE, self._message_tr("Все файлы") + " (*.*)"))
         menu.exec(self.attach_btn.mapToGlobal(self.attach_btn.rect().topRight()))
 
     def _pick_and_send(self, kind: AttachKind, file_filter: str) -> None:
         if self.chat is None:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Выберите файл", "", file_filter)
-        if not path:
+        target = self._media_target()
+        path, _ = QFileDialog.getOpenFileName(self, self._message_tr("Выберите файл"), "", file_filter)
+        if not path or not self._media_target_current(target):
             return
-        chat_id = self.chat.id
         text = self.input.toPlainText().strip()
         self.input.clear()
-        self._send_media_async(self.service.send_media, chat_id, path, kind, text=text)
+        self._send_media_async(self.service.send_media, target[0], path, kind, text=text)
+
+    def _media_target(self):
+        return self.chat.id, self._history_generation, self._capture_history_context()
+
+    def _media_target_current(self, target) -> bool:
+        # Modal file pickers and delayed recorder signals can outlive a chat.
+        if self._history_current(*target):
+            return True
+        if isValid(self):
+            QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
+        return False
 
     def _send_media_async(self, method, chat_id: int, *args, **options) -> None:
         """Queue a media send. An upload runs for minutes, so the stored pending row is
@@ -1302,7 +1675,10 @@ class ChatView(QWidget):
         binding = self._capture_history_context()
         owner = getattr(self.service, 'my_id', None)
         hint = self._pending_text_stored
-        options['on_pending'] = lambda: hint.emit(chat_id, binding)
+        if binding is not None:
+            options['context'] = binding[1]
+        origin = self._history_target
+        options['on_pending'] = lambda: hint.emit(chat_id, binding, origin)
 
         def complete(message=None, error=None):
             if not isValid(self) or getattr(self.service, 'my_id', None) != owner:
@@ -1312,6 +1688,8 @@ class ChatView(QWidget):
             else:
                 # send_media returns the stored message even when the upload failed, so
                 # the reason is shown the same way as for a text message.
+                if message is not None:
+                    self._resume_after_send(chat_id, origin)
                 self._on_sent(chat_id, message)
 
         run_async(method, chat_id, *args, **options,
@@ -1319,12 +1697,16 @@ class ChatView(QWidget):
 
     def _media_error(self, chat_id: int, message: str) -> None:
         self._after_send(chat_id)
-        QMessageBox.warning(self, "Не удалось отправить", f"Ошибка загрузки: {message}")
+        if message == MEDIA_TARGET_CHANGED:
+            QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
+            return
+        QMessageBox.warning(self, self._message_tr("Не удалось отправить"),
+                            tr("Ошибка загрузки: {error}", self._message_action_language(), error=message))
 
     # ───────────────────────── voice ─────────────────────────
 
     def _toggle_voice(self) -> None:
-        if self.chat is None:
+        if self.chat is None or self._voice_target is not None:
             return
         try:
             from .media import MULTIMEDIA_AVAILABLE, VoiceRecorder
@@ -1333,34 +1715,156 @@ class ChatView(QWidget):
             VoiceRecorder = None
         if not MULTIMEDIA_AVAILABLE:
             QMessageBox.information(
-                self, "Голосовые недоступны",
-                "Модуль QtMultimedia не установлен. Установите PySide6-Addons "
-                "для записи голосовых сообщений.",
+                self, self._message_tr("Голосовые недоступны"),
+                self._message_tr("Модуль QtMultimedia не установлен. Установите PySide6-Addons "
+                                 "для записи голосовых сообщений."),
             )
             return
-        if self._recorder is None:
-            self._recorder = VoiceRecorder(self.settings)
-            self._recorder.recorded.connect(self._on_voice_recorded)
-            self._recorder.cancelled.connect(self._on_voice_cancelled)
-        if self._recorder.is_recording():
+        recorder = self._recorder = VoiceRecorder(self.settings)
+        recorder.setParent(self)
+        recorder.recorded.connect(self._on_voice_recorded)
+        recorder.cancelled.connect(self._on_voice_cancelled)
+        recorder.level.connect(self.voice_bar.set_level)
+        recorder.quiet.connect(self.voice_bar.set_mute_warning)
+        recorder.paused.connect(self.voice_bar.set_paused)
+        self._voice_target = self._media_target()
+        self.voice_bar.begin()
+        self._set_composer_visible(True)
+        recorder.start()
+
+    def _pause_voice(self):
+        if self._voice_target is not None:
+            self._recorder.toggle_pause()
+
+    def _send_voice(self):
+        if self._voice_target is not None and self._recorder.is_recording():
+            self.voice_bar.set_checking()
             self._recorder.stop()
-        else:
-            self.voice_btn.setIcon(line_icon('stop', self.settings.accent))
-            self.voice_btn.setToolTip("Остановить и отправить")
-            self._recorder.start()
+
+    def _cancel_voice(self):
+        if self._voice_target is not None:
+            self._recorder.cancel()
+            self._reset_voice()
 
     def _on_voice_recorded(self, path: str, duration_ms: int) -> None:
-        self.voice_btn.setIcon(line_icon('microphone', palette_for(self.settings.theme).text_dim))
-        self.voice_btn.setToolTip("Записать голосовое сообщение")
+        if self.sender() is not None and self.sender() is not self._recorder:
+            return
+        target = self._voice_target
+        if target is not None and not self._history_current(*target):
+            self._recorder.discard_file(path)
+            self._reset_voice()
+            QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
+            return
+        self._reset_voice()
         if self.chat is None or not path:
             return
         self._send_media_async(self.service.send_voice, self.chat.id, path, duration_ms)
 
     def _on_voice_cancelled(self) -> None:
+        if self.sender() is not None and self.sender() is not self._recorder:
+            return
+        reason = getattr(self._recorder, 'failure_reason', None)
+        device = getattr(self._recorder, 'input_name', '')
+        self._reset_voice()
+        if not isinstance(reason, str) or not reason:
+            reason = 'Не удалось записать голосовое сообщение. Проверьте микрофон и доступ к папке для записи.'
+        if os.name == 'nt' and device and isinstance(device, str):
+            from .media import MIC_OFF, NO_SOUND
+            if reason in (MIC_OFF, NO_SOUND):
+                self._voice_input_warning(reason, device)
+                return
+        QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(reason))
+
+    def _voice_input_warning(self, reason, device):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowTitle(self._message_tr('Не отправлено'))
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(self._message_tr(reason))
+        box.setInformativeText(device)
+        settings = box.addButton(self._message_tr('Настройки микрофона'), QMessageBox.ButtonRole.ActionRole)
+        close = box.addButton(QMessageBox.StandardButton.Ok)
+        box.setDefaultButton(close)
+        box.setEscapeButton(close)
+        box.exec()
+        chosen = box.clickedButton() is settings
+        box.deleteLater()
+        if chosen:
+            if not QDesktopServices.openUrl(QUrl('ms-settings:sound-defaultinputproperties')):
+                QDesktopServices.openUrl(QUrl('ms-settings:sound'))
+
+    def _reset_voice(self) -> None:
+        self._voice_target = None
+        recorder, self._recorder = self._recorder, None
+        if recorder is not None:
+            recorder.deleteLater()
+        self.voice_bar.reset()
+        self._set_composer_visible(self.chat is not None)
         self.voice_btn.setIcon(line_icon('microphone', palette_for(self.settings.theme).text_dim))
-        self.voice_btn.setToolTip("Записать голосовое сообщение")
+        self._translate_composer(self._message_action_language())
+        if self.input.isVisible():
+            self.input.setFocus()
 
     # ───────────────────────── media open / play ─────────────────────────
+
+    def _unplayed_voice_indices(self, msg):
+        if (msg.outgoing or msg.display_source != 'outer' or type(msg.id) is not int
+                or self._metadata_owner is None or msg.status != 'sent'):
+            return set()
+        store = getattr(self.service, 'store', None)
+        if not isinstance(store, Store):
+            return set()
+        try:
+            return {i for i, item in enumerate(msg.attaches)
+                    if item.type == 'AUDIO' and not item.deleted
+                    and not store.voice_played(self._metadata_owner[1], msg.chat_id, msg.id, i)}
+        except ValueError:
+            return set()
+
+    @staticmethod
+    def _playback_key(item):
+        # A refreshed download link may still refer to the same server file.
+        if item.file_id is not None:
+            return item.type, item.file_id
+        return item.type, item.token, item.url, item.base_url, item.local_path
+
+    def _playback_row(self, target, selection):
+        if not self._history_current(*target):
+            return None
+        message_id, index, key = selection
+        for row in self._rows:
+            current = row['msg']
+            if (current.id != message_id or current.chat_id != target[0]
+                    or current.display_source != 'outer' or current.status != 'sent'
+                    or index >= len(current.attaches)):
+                continue
+            item = current.attaches[index]
+            if not item.deleted and self._playback_key(item) == key and self._message_survives(current):
+                return row
+        return None
+
+    def _voice_playback_callback(self, msg, attach, target):
+        if msg.outgoing or attach.type != 'AUDIO' or self._metadata_owner is None:
+            return None
+        index = next((i for i, item in enumerate(msg.attaches) if item is attach), None)
+        if index is None or index not in self._unplayed_voice_indices(msg):
+            return None
+        owner = self._metadata_owner[1]
+        selection = msg.id, index, self._playback_key(attach)
+
+        def heard():
+            row = self._playback_row(target, selection)
+            if row is None or row['msg'].outgoing:
+                return
+            try:
+                self.service.store.mark_voice_played(owner, target[0], selection[0], index)
+            except ValueError:
+                return
+            row['bubble'].mark_voice_played(index)
+        return heard
 
     def _open_media(self, msg: Message, attach: Attach) -> None:
         if attach.is_image and attach.deleted:
@@ -1379,34 +1883,62 @@ class ChatView(QWidget):
             # Nested media cannot reuse the ordinary current-chat resolver.
             # FILE above has its own exact selected-attachment descriptor.
             return
+        if self.chat is None or self.chat.id != msg.chat_id or attach.deleted:
+            return
+        target = self._media_target()
+        heard = self._voice_playback_callback(msg, attach, target)
         # Локальный файл (например, только что отправленный) открываем сразу.
         if attach.local_path and os.path.isfile(attach.local_path):
-            self._show_media(attach.local_path, attach)
+            self._pending_playback = None
+            self._show_media(attach.local_path, attach, heard)
             return
         if msg.id is None:
             QMessageBox.information(self, "Медиа", "Файл ещё не доступен на сервере.")
             return
-        chat_id = self.chat.id if self.chat else msg.chat_id
+        index = next((i for i, item in enumerate(msg.attaches) if item is attach), None)
+        if index is None:
+            return
+        selection = msg.id, index, self._playback_key(attach)
+        request = target, selection
+        if self._pending_playback == request:
+            return
+        self._pending_playback = request
+
+        def resolved(url):
+            # Identity distinguishes an old reply after selecting A, B, then A again.
+            if not isValid(self) or self._pending_playback is not request:
+                return
+            self._pending_playback = None
+            if self._playback_row(target, selection) is not None:
+                self._on_media_url(url, attach, heard)
+
         run_async(
-            self.service.resolve_attach_url, attach, chat_id, msg.id,
-            on_done=lambda url: self._on_media_url(url, attach),
-            on_error=lambda e: QMessageBox.warning(self, "Медиа", str(e)),
+            self.service.resolve_attach_url, attach, msg.chat_id, msg.id,
+            on_done=resolved, on_error=lambda _error: resolved(None),
         )
 
-    def _on_media_url(self, url: Optional[str], attach: Attach) -> None:
-        if not url:
+    def _on_media_url(self, url: Optional[str], attach: Attach, heard=None) -> None:
+        from PySide6.QtCore import QUrl
+        src = QUrl(url) if isinstance(url, str) else QUrl()
+        if not src.isValid() or src.scheme() != 'https' or not src.host() or src.userInfo():
             QMessageBox.information(self, "Медиа", "Не удалось получить ссылку на файл.")
             return
-        self._show_media(url, attach)
+        self._show_media(url, attach, heard)
 
-    def _show_media(self, url_or_path: str, attach: Attach) -> None:
+    def _show_media(self, url_or_path: str, attach: Attach, heard=None) -> None:
         try:
             from .media import MediaViewer
         except Exception:
             self._open_externally(url_or_path)
             return
         viewer = MediaViewer(url_or_path, attach, self.settings, self)
-        viewer.exec()
+        if heard is not None:
+            viewer.playback_started.connect(heard)
+        try:
+            viewer.exec()
+        finally:
+            if isValid(viewer):
+                viewer.deleteLater()
 
     def _play_voice(self, msg: Message, attach: Attach) -> None:
         self._open_media(msg, attach)
@@ -1422,8 +1954,10 @@ class ChatView(QWidget):
     # ───────────────────────── push ─────────────────────────
 
     def on_incoming(self, msg: Message) -> None:
-        if self.chat and msg.chat_id == self.chat.id:
-            self.reload()
+        # Arrivals belong to the latest timeline. Edits and deletions for a
+        # search window are delivered separately through apply_message_change.
+        if self.chat and msg.chat_id == self.chat.id and self._history_target is None:
+            self.reload(preserve_position=True)
 
 
 class _ForwardChatDialog(QDialog):
@@ -1500,18 +2034,22 @@ class _InputEdit(QPlainTextEdit):
 
 
 class _DayDivider(QWidget):
-    def __init__(self, text: str) -> None:
+    def __init__(self, time_ms: int | float | None) -> None:
         super().__init__()
+        self._time_ms = time_ms
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 8, 0, 8)
         lay.addStretch(1)
-        pill = QLabel(text)
+        self.pill = pill = QLabel(fmt_day_divider(time_ms))
         pill.setStyleSheet(
             "background: rgba(127,127,127,0.18); color: palette(mid);"
             "border-radius:10px; padding:3px 12px; font-size:12px;"
         )
         lay.addWidget(pill)
         lay.addStretch(1)
+
+    def refresh_date(self):
+        self.pill.setText(fmt_day_divider(self._time_ms))
 
 
 def _day_key(ms: int | None) -> str:

@@ -9,7 +9,7 @@ import threading
 from ..protocol.client import AuthenticatedSession, MaxError, MaxWriteNotStarted, MaxWriteOutcomeUnknown
 from ..protocol.contact_create_contracts import (
     CONTACT_CREATE, contact_phone, contact_create_payload, contact_create_reply, contact_create_readback,
-    contact_create_name_matches,
+    contact_create_name_matches, contact_create_phone_matches,
 )
 from ..protocol.folder_contracts import int64
 from .models import Contact
@@ -17,6 +17,10 @@ from .models import Contact
 
 UNKNOWN = ('Результат сохранения не подтверждён. Нажмите «Проверить сохранение». '
            'Повторная отправка для этого номера заблокирована до подтверждения.')
+
+
+class ContactCreateDraftConflict(MaxWriteOutcomeUnknown):
+    """A different draft for this owner and number is awaiting verification."""
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,11 @@ class ContactCreateServiceMixin:
                     relevant = ('flags', 'status', 'phone', 'names', 'accountStatus', 'options', 'service')
                     differences = [key for key in relevant
                                    if (key in current, current.get(key)) != (key in actual, actual.get(key))]
+                    # The validated readback already matches the submitted
+                    # number. Preserve presence checks and all other fields.
+                    if ('phone' in differences and 'phone' in actual and 'phone' in current
+                            and contact_create_phone_matches(current['phone'], pending['payload']['phone'])):
+                        differences.remove('phone')
                     if differences:
                         self._log_contact_creation_readback(reason, pending, data, differences=differences)
                         raise MaxWriteOutcomeUnknown(UNKNOWN)
@@ -111,10 +120,9 @@ class ContactCreateServiceMixin:
                                                     require_name_match=pending.get('is_new') is not False)
             self._remember_contact_info({'contacts': [actual]})
             contact = next(row for row in self.store.list_contacts() if row.id == identity)
-            if 'phone' not in actual:
-                #41 (or recovery46) bound this exact ID to the submitted phone;
-                #32 confirmed the saved contact. Keep that known input in the
-                #local book, without inventing an optional field in raw DTOs.
+            if contact.phone != pending['payload']['phone']:
+                # Keep the confirmed international format locally, even if
+                # the raw DTO omitted the number or used an integral float.
                 contact.phone = pending['payload']['phone']
                 self.store.upsert_contact(contact)
                 self._invalidate_contacts()
@@ -143,6 +151,10 @@ class ContactCreateServiceMixin:
         try:
             self._require_history_context(binding)
             if key in self._contact_create_pending:
+                # Compare normalized values under the write lock. Do not expose
+                # the original name or phone in the exception or diagnostics.
+                if self._contact_create_pending[key]['payload'] != payload:
+                    raise ContactCreateDraftConflict(UNKNOWN)
                 raise MaxWriteOutcomeUnknown(UNKNOWN)
             profile = self._history_cache_write(binding, self.store.load_profile)
             if profile is not None and profile.id == binding[0] and profile.phone:
@@ -179,7 +191,7 @@ class ContactCreateServiceMixin:
                 raise MaxError(text)
             try:
                 record, is_new = contact_create_reply(frame.decoded)
-                if 'phone' in record and '+' + str(int(record['phone'])) != payload['phone']:
+                if 'phone' in record and not contact_create_phone_matches(record['phone'], payload['phone']):
                     raise ValueError('MAX вернул контакт с другим номером')
                 pending.update(contact_id=record['id'], is_new=is_new, ack_contact=copy.deepcopy(record))
                 return self._finish_contact_creation(binding, key, pending)
@@ -207,6 +219,8 @@ class ContactCreateServiceMixin:
                     self._require_history_context(binding)
                     if not isinstance(found, dict) or not int64(found.get('id')):
                         raise ValueError('MAX не вернул контакт')
+                    if 'phone' in found and not contact_create_phone_matches(found['phone'], phone):
+                        raise ValueError('MAX вернул контакт с другим номером')
                     pending['contact_id'] = found['id']
                 return self._finish_contact_creation(binding, key, pending)
             except Exception:

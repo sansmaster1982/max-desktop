@@ -11,6 +11,7 @@ import uuid
 from ..protocol.client import MaxError, MaxWriteNotStarted, MaxWriteOutcomeUnknown
 from ..protocol.conversation_actions_contracts import parse_action_contact_readback, parse_stop_bot_ack
 from ..protocol.conversation_lifecycle_contracts import chat_sync_time, lifecycle_readback, parse_lifecycle_ack
+from .contact_writes import contact_writes
 from .conversation_info_service import _peer
 
 
@@ -52,10 +53,11 @@ class BotDeleteServiceMixin:
                     if owner == context.owner_id and (chat_id == context.chat_id or
                             family == 'stop_bot' and getattr(pending, 'peer_id', None) == context.peer_id):
                         return True
-        for name in ('_pending_folder_write', '_pending_contact_write', '_pending_contact_profile_write'):
-            pending = getattr(self, name, None)
-            if pending and pending.get('owner') == context.owner_id:
-                return True
+        folder = getattr(self, '_pending_folder_write', None)
+        if folder and folder.get('owner') == context.owner_id:
+            return True
+        if contact_writes(self).pending((context.owner_id, context.peer_id)):
+            return True
         report = self.store.conversation_report_journal(context.owner_id, 7, context.peer_id)
         return bool(report and report.get('status') != 'confirmed')
 

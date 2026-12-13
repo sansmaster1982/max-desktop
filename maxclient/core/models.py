@@ -13,6 +13,7 @@ A_PHOTO = "PHOTO"
 A_VIDEO = "VIDEO"
 A_AUDIO = "AUDIO"
 A_VIDEO_MSG = "VIDEO_MSG"
+VISUAL_MEDIA_TYPES = (A_PHOTO, A_VIDEO, A_VIDEO_MSG)
 A_FILE = "FILE"
 A_STICKER = "STICKER"
 A_CONTROL = "CONTROL"
@@ -84,6 +85,8 @@ class Contact:
     avatar_url: Optional[str] = None
     is_verified: bool = False
     server_fields: Optional[frozenset[str]] = field(default=None, repr=False, compare=False)
+    # Current-owner search projection only. Never persist over the saved alias.
+    profile_name: Optional[str] = field(default=None, repr=False, compare=False)
 
     @property
     def display(self) -> str:
@@ -109,6 +112,17 @@ class Chat:
     pin_order: Optional[int] = None
     # Presence matters for partial DTOs: a missing counter is not a server zero.
     server_fields: Optional[frozenset[str]] = field(default=None, repr=False, compare=False)
+
+    peer_read_mark: int | float | None = None
+
+    def read_by_peer(self, message: "Message", owner_id: int) -> bool:
+        """Only the other participant's server timestamp covers a sent message."""
+        return (self.chat_type == 'DIALOG' and self.id != 0 and not self.is_group and not self.is_channel
+                and type(owner_id) is int and type(self.peer_user_id) is int and self.peer_user_id != owner_id
+                and message.chat_id == self.id and message.outgoing is True and message.status == 'sent'
+                and type(message.sender) is int and message.sender == owner_id and type(message.id) is int
+                and message.time_confirmed and _finite_file_number(message.time_ms)
+                and _finite_file_number(self.peer_read_mark) and 0 < message.time_ms <= self.peer_read_mark)
 
     @property
     def display(self) -> str:
@@ -183,7 +197,7 @@ class Attach:
             duration_ms=_to_int(m.get("duration") or m.get("durationMs")),
             file_metadata_confirmed=file_valid,
             deleted=(m.get('deleted') is True if t == A_FILE else
-                     ('deleted' in m and m['deleted'] is not False) if t == A_PHOTO else False),
+                     t in VISUAL_MEDIA_TYPES and m.get('deleted', False) is not False),
             file_item_type=file_item_type if file_item_type in ('REGULAR', 'DELAYED') else 'REGULAR',
             file_update_time=file_update_time if _finite_file_number(file_update_time) else None,
             control_metadata_confirmed=control_valid,
@@ -297,8 +311,14 @@ class ForwardedMessage:
     attaches: list[Attach] = field(default_factory=list)
 
 
-def _forward_id(value):
+def _link_id(value):
     return type(value) is int and -(2**63) <= value < 2**63
+
+
+def message_chat_matches(value: dict, chat_id: Optional[int]) -> bool:
+    """A supplied chat ID must agree with the enclosing chat, including its type."""
+    return "chatId" not in value or (
+        _link_id(chat_id) and _link_id(value["chatId"]) and value["chatId"] == chat_id)
 
 
 def parse_forwarded_message(message: dict, *, previous=None) -> Optional[ForwardedMessage]:
@@ -311,18 +331,18 @@ def parse_forwarded_message(message: dict, *, previous=None) -> Optional[Forward
     nested = link.get('message')
     chat_id = link.get('chatId')
     chat_name = link.get('chatName') if isinstance(link.get('chatName'), str) else None
-    unavailable = ForwardedMessage(source_chat_id=chat_id if _forward_id(chat_id) else None,
+    unavailable = ForwardedMessage(source_chat_id=chat_id if _link_id(chat_id) else None,
                                    chat_name=chat_name)
     # A reference-only partial ACK cannot replace already proven content.
     if ('message' not in link and isinstance(previous, ForwardedMessage)
-            and previous.available and _forward_id(link.get('messageId'))
+            and previous.available and _link_id(link.get('messageId'))
             and link['messageId'] == previous.source_message_id and chat_id == previous.source_chat_id
             and 'postId' not in link):
         return copy.deepcopy(previous)
-    if (not isinstance(nested, dict) or not _forward_id(chat_id) or 'postId' in link
-            or not _forward_id(nested.get('id')) or not _finite_file_number(nested.get('time'))
+    if (not isinstance(nested, dict) or not _link_id(chat_id) or 'postId' in link
+            or not _link_id(nested.get('id')) or not _finite_file_number(nested.get('time'))
             or nested.get('type') not in ('USER', 'CHANNEL', 'CHANNEL_ADMIN')
-            or ('sender' in nested and not _forward_id(nested['sender']))
+            or ('sender' in nested and not _link_id(nested['sender']))
             or ('text' in nested and not isinstance(nested['text'], str))
             or ('updateTime' in nested and not _finite_file_number(nested['updateTime']))
             or ('status' in nested and nested['status'] not in ('EDITED', 'SPAM', 'DELAYED_FIRE_ERROR'))
@@ -333,9 +353,9 @@ def parse_forwarded_message(message: dict, *, previous=None) -> Optional[Forward
         return unavailable
     schedule, valid_schedule, _supplied = file_message_schedule(message)
     version = message.get('updateTime')
-    outer_confirmed = (_forward_id(message.get('id')) and _finite_file_number(message.get('time'))
+    outer_confirmed = (_link_id(message.get('id')) and _finite_file_number(message.get('time'))
         and message.get('type') in ('USER', 'CHANNEL', 'CHANNEL_ADMIN') and valid_schedule
-        and ('sender' not in message or _forward_id(message['sender']))
+        and ('sender' not in message or _link_id(message['sender']))
         and ('updateTime' not in message or _finite_file_number(version))
         and ('status' not in message or message['status'] in ('EDITED', 'SPAM', 'DELAYED_FIRE_ERROR')))
     selected = []
@@ -373,10 +393,10 @@ def forwarded_from_data(value) -> Optional[ForwardedMessage]:
             or value.get('chat_name') is not None and not isinstance(value['chat_name'], str)
             or not isinstance(value.get('attaches'), list) or len(value['attaches']) > 1000):
         return None
-    if any(value.get(key) is not None and not _forward_id(value[key])
+    if any(value.get(key) is not None and not _link_id(value[key])
            for key in ('source_chat_id', 'source_message_id', 'source_sender_id')):
         return None
-    if value['available'] and (not all(_forward_id(value.get(key)) for key in ('source_chat_id', 'source_message_id'))
+    if value['available'] and (not all(_link_id(value.get(key)) for key in ('source_chat_id', 'source_message_id'))
             or not _finite_file_number(value.get('source_time_ms'))
             or value.get('source_type') not in ('USER', 'CHANNEL', 'CHANNEL_ADMIN')):
         return None
@@ -412,6 +432,7 @@ class Message:
     link: Optional[dict] = None
     update_time_ms: int | float | None = None
     forwarded: Optional[ForwardedMessage] = None
+    time_confirmed: bool = True  # False while an ID-only ACK still displays the local send time.
 
     @property
     def display_source(self) -> str:
@@ -503,11 +524,13 @@ class Message:
             sender=sender,
             text=m["text"] if isinstance(m.get("text"), str) else "",
             time_ms=_sanitize_time(m["time"]) if "time" in m else 0,
+            time_confirmed="time" in m,
             outgoing=(my_id is not None and sender == my_id),
             status="sent",
             attaches=attaches,
             reaction_info=parse_reaction_info(m.get("reactionInfo")),
-            link=parse_message_link(m.get("link")),
+            link=(parse_message_link(m.get("link"), chat_id=chat_id, message_id=m.get("id"))
+                  if message_chat_matches(m, chat_id) else None),
             update_time_ms=_sanitize_time(m['updateTime']) if 'updateTime' in m else None,
             forwarded=parse_forwarded_message(m),
         )
@@ -537,15 +560,41 @@ def parse_reaction_info(value: Any) -> dict:
     return result
 
 
-def parse_message_link(value: Any) -> Optional[dict]:
-    """Preserve the proven reply/forward reference fields, without hidden data."""
-    if (not isinstance(value, dict) or value.get("type") not in {"REPLY", "FORWARD"}
-            or type(value.get("messageId")) is not int):
+def parse_message_link(value: Any, *, chat_id: Optional[int] = None,
+                       message_id: Optional[int] = None) -> Optional[dict]:
+    """Keep a flat reference only. Never cache a received reply's nested body."""
+    if not isinstance(value, dict) or value.get("type") not in ("REPLY", "FORWARD"):
         return None
-    result = {"type": value["type"], "messageId": value["messageId"]}
-    if value["type"] == "FORWARD":
-        if type(value.get("chatId")) is not int:
+    target = value.get("messageId")
+    if value["type"] == "REPLY":
+        nested = value.get("message", {})
+        if not isinstance(nested, dict) or not message_chat_matches(nested, chat_id):
             return None
+        # In a direct conversation MAX sends link.chatId=0 with a nested
+        # original. This marker scopes the reference to the enclosing message.
+        # Never use it to look up a message in chat 0 (Saved Messages).
+        inline_reply = (type(value.get("chatId")) is int and value["chatId"] == 0
+                        and _link_id(chat_id) and _link_id(message_id)
+                        and "message" in value and "postId" not in value
+                        and _link_id(nested.get("sender")) and _finite_file_number(nested.get("time")))
+        if not inline_reply and not message_chat_matches(value, chat_id):
+            return None
+        if "message" in value:
+            if not _link_id(nested.get("id")):
+                return None
+            if "messageId" in value and (not _link_id(target) or target != nested["id"]):
+                return None
+            target = nested["id"]
+        if not _link_id(target) or target == message_id:
+            return None
+        if "postId" in value and not _link_id(value["postId"]):
+            return None
+        if "postId" in nested and (not _link_id(nested["postId"]) or nested["postId"] != value.get("postId")):
+            return None
+    elif type(target) is not int or type(value.get("chatId")) is not int:
+        return None
+    result = {"type": value["type"], "messageId": target}
+    if value["type"] == "FORWARD":
         result["chatId"] = value["chatId"]
     if type(value.get("postId")) is int:
         result["postId"] = value["postId"]

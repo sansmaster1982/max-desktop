@@ -85,6 +85,11 @@ _CONTENT_TYPES = {
 
 _BLOCK = 64 * 1024
 _STOPPED = "Загрузка остановлена: соединение с MAX закрыто."
+_MISSING_FILE = "Файл не найден. Выберите его заново."
+_FILE_ACCESS = "Нет доступа к файлу. Проверьте права на чтение или закройте программу, которая его использует."
+_OPEN_FAILED = "Не удалось открыть файл. Выберите другой файл."
+_EMPTY_FILE = "Пустой файл нельзя отправить. Выберите другой файл."
+LOCAL_UPLOAD_ERRORS = frozenset((_MISSING_FILE, _FILE_ACCESS, _OPEN_FAILED, _EMPTY_FILE))
 
 
 @dataclass
@@ -166,15 +171,19 @@ def upload_and_build_attach(
     # берутся из одного дескриптора, а недоступный файл не расходует адрес загрузки.
     try:
         handle = open(path, "rb")
+    except FileNotFoundError:
+        _fail(client, kind, "local", _MISSING_FILE)
+    except PermissionError:
+        _fail(client, kind, "local", _FILE_ACCESS)
     except (OSError, TypeError, ValueError):
-        _fail(client, kind, "local", "Файл не найден или недоступен.")
+        _fail(client, kind, "local", _OPEN_FAILED)
     with handle:
         try:
             size = os.fstat(handle.fileno()).st_size
         except OSError:
             _fail(client, kind, "local", "Не удалось прочитать файл.")
         if size == 0:
-            _fail(client, kind, "local", "Файл пустой, отправить его нельзя.")
+            _fail(client, kind, "local", _EMPTY_FILE)
         if kind == AttachKind.PHOTO:
             result = _upload_photo(client, handle, path, epoch, on_progress, timeout, profile)
         else:

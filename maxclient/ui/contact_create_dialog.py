@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 from shiboken6 import isValid
 
-from ..core.contact_create import ContactCreateResult
+from ..core.contact_create import ContactCreateDraftConflict, ContactCreateResult
 from ..core.models import Contact
 from ..core.i18n import normalize_language, tr
 from ..protocol.client import MaxWriteOutcomeUnknown
@@ -16,11 +16,16 @@ from ..protocol.folder_contracts import int64
 from .async_runner import run_async
 
 
+_PREVIOUS_SAVE = 'Новые данные не отправлены. Проверка относится к предыдущему сохранению для этого номера.'
+_PREVIOUS_CONFIRMED = 'Предыдущее сохранение подтверждено. Новые данные не отправлены.'
+
+
 @dataclass(frozen=True)
 class _Failure:
     message: str
     uncertain: bool = False
     app_owned: bool = True
+    different_draft: bool = False
 
 
 def _save(service, payload, context, verify=False):
@@ -30,6 +35,8 @@ def _save(service, payload, context, verify=False):
             return service.verify_contact_creation(payload['phone'], context=context)
         return service.create_contact_by_phone(payload['phone'], payload['firstName'],
                                                payload.get('lastName', ''), context=context)
+    except ContactCreateDraftConflict:
+        return _Failure(_PREVIOUS_SAVE, True, different_draft=True)
     except MaxWriteOutcomeUnknown:
         return _Failure('Сохранение пока не подтверждено. Проверьте результат перед повторной попыткой.', True)
     except Exception as exc:
@@ -54,6 +61,7 @@ class ContactCreateDialog(QDialog):
         self._closed = False
         self._request = None
         self._pending_payload = None
+        self._different_draft = False
         try:
             self._context = service.search_context()
         except (AttributeError, ValueError):
@@ -124,9 +132,7 @@ class ContactCreateDialog(QDialog):
         for button, source in ((self.cancel_button, 'Отмена'), (self.save_button, 'Сохранить контакт'),
                                (self.verify_button, 'Проверить сохранение')):
             button.setText(tr(source, self._language))
-        if self._message_source is not None:
-            source, app_owned = self._message_source
-            self.result_label.setText(tr(source, self._language) if app_owned else source)
+        self._render_message()
 
     retranslate = set_language
 
@@ -180,17 +186,30 @@ class ContactCreateDialog(QDialog):
             if (isinstance(result, ContactCreateResult) and isinstance(result.contact, Contact)
                     and int64(result.contact.id)):
                 self.contact_saved.emit(result.contact)
+                if not self._current():
+                    self._expire()
+                    return
                 if result.is_new is False:
                     notice = tr('Контакт уже есть в MAX.', self._language)
-                    if not result.name_matches:
+                    if self._different_draft:
+                        if not result.name_matches:
+                            notice += ' ' + tr('Сохранено прежнее имя.', self._language)
+                        notice += ' ' + tr('Новые данные не отправлены.', self._language)
+                    elif not result.name_matches:
                         notice += ' ' + tr('Сохранено прежнее имя; изменить его можно в карточке контакта.', self._language)
                     self.save_notice.emit(notice)
+                elif self._different_draft:
+                    self.save_notice.emit(tr(_PREVIOUS_CONFIRMED, self._language))
                 self.accept()
                 return
             failure = result if isinstance(result, _Failure) else _Failure('MAX не подтвердил сохранение контакта.', True)
+            if failure.different_draft:
+                self._different_draft = True
             self._message(failure.message, app_owned=failure.app_owned)
             if failure.uncertain:
-                self._pending_payload = payload
+                # Keep the user's draft visible. Only the service knows which
+                # names actually went out with the original write.
+                self._pending_payload = {'phone': payload['phone']}
                 self.verify_button.show()
                 self.verify_button.setEnabled(True)
                 self.save_button.hide()
@@ -214,11 +233,22 @@ class ContactCreateDialog(QDialog):
 
     def _message(self, text, *, app_owned=True):
         self._message_source = (text, app_owned)
-        self.result_label.setText(tr(text, self._language) if app_owned else text)
+        self._render_message()
         self.result_label.show()
+
+    def _render_message(self):
+        if self._message_source is None:
+            return
+        source, app_owned = self._message_source
+        text = tr(source, self._language) if app_owned else source
+        if self._different_draft and source != _PREVIOUS_SAVE:
+            text = tr(_PREVIOUS_SAVE, self._language) + '\n' + text
+        self.result_label.setText(text)
 
     def _expire(self):
         self._context = self._request = None
+        self._different_draft = False
+        self._pending_payload = None
         if not isValid(self) or self._closed:
             return
         self._enable_fields(False)

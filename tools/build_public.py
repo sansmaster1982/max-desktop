@@ -1,5 +1,6 @@
 """Pinned onedir packaging. No account data is included; build log/manifest retained."""
 import argparse
+import ast
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -27,6 +28,12 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     source, out = args.source.resolve(), args.out.resolve()
+    module = ast.parse((source / 'maxclient' / '__init__.py').read_text(encoding='utf-8'))
+    version, = [ast.literal_eval(node.value) for node in module.body
+                if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '__version__'
+                                                       for t in node.targets)]
+    if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyz.-' for c in version):
+        raise SystemExit('Invalid MAXIM version')
     tools = Path(__file__).resolve().parent
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 11):
         raise SystemExit('Build requires Windows CPython 3.11')
@@ -86,15 +93,16 @@ def main():
         run = subprocess.run([str(bundle / 'MAXIM.exe'), '--selftest'], cwd=smoke,
             env=env, stdout=log, stderr=subprocess.STDOUT, timeout=60)
     report = (smoke / 'selftest.log').read_text(encoding='utf-8') if (smoke / 'selftest.log').exists() else ''
-    if run.returncode != 0 or 'SELFTEST OK' not in report:
+    if (run.returncode != 0 or 'SELFTEST OK' not in report
+            or 'websocket-client + offline QR=ok' not in report or 'QMediaPlayer=ok' not in report):
         raise SystemExit('Frozen offline smoke failed; evidence retained')
     after = source_manifest(source)
     if source_hashes != after:
         raise SystemExit('Source changed during build')
-    archive = Path(shutil.make_archive(str(out / 'MAXIM-1.1.0-alpha.4-windows-x64'), 'zip', bundle.parent, bundle.name))
-    receipt = {'version': '1.1.0-alpha.4', 'python': sys.version, 'dependencies': versions,
+    archive = Path(shutil.make_archive(str(out / f'MAXIM-{version}-windows-x64'), 'zip', bundle.parent, bundle.name))
+    receipt = {'version': version, 'python': sys.version, 'dependencies': versions,
         'sourceManifest': source_hashes, 'sourceUnchanged': True, 'selftestPassed': True,
-        'selftestScope': 'isolated empty data; login UI+QtMultimedia construction only',
+        'selftestScope': 'isolated empty data; login UI, WebSocket import, offline QR, QtMultimedia',
         'realLoginTested': False, 'networkGuard': 'Python audit hook; no native-network verification claim',
         'binarySigned': False, 'licenseReviewRequired': True, 'byteReproducibilityClaimed': False,
         'webEngineBundled': False, 'miniappsAvailableInExecutable': False,

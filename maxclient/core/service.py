@@ -10,6 +10,7 @@ import ast
 import re
 import copy
 import math
+import ntpath
 import shutil
 import tempfile
 import threading
@@ -22,12 +23,13 @@ from urllib.parse import urlsplit
 
 from ..protocol.client import (ConnectionState, MaxClient, MaxFrame, MaxLoginFailed,
                                MaxNotConnected, MaxTimeout, MaxWriteOutcomeUnknown)
+from ..protocol.conversation_contracts import explicit_media_url
 from ..protocol.folder_contracts import FOLDER_FILTERS, FOLDER_OPTIONS
 from ..protocol.settings_contracts import privacy_values, user_setting_values, chat_notification_values
 from ..protocol.errors import MaxUploadError
 from ..protocol.uploader import AttachKind, upload_and_build_attach
 from .config import AppPaths, Session, Settings, _load_or_create_device_profile
-from .models import Attach, Chat, Contact, Message, Profile, parse_reaction_info, parse_message_link, server_attaches
+from .models import Attach, Chat, Contact, Message, Profile, message_chat_matches
 from .photo_prepare import prepare_photo
 from .store import Store
 from .folder_block_service import FolderBlockServiceMixin
@@ -193,14 +195,15 @@ def _video_play_url(reply) -> Optional[str]:
     if not isinstance(reply, dict):
         return None
     for name in _VIDEO_PLAY_FIELDS:
-        value = reply.get(name)
-        if isinstance(value, str) and value.startswith("https://"):
+        value = explicit_media_url(reply.get(name))
+        if value is not None:
             return value
     return None
 
 
 # Сколько секунд сообщение с загруженным вложением ждёт новую сессию после обрыва.
 UPLOAD_SESSION_WAIT = 60.0
+MEDIA_TARGET_CHANGED = 'Чат или сеанс изменился. Выберите вложение заново.'
 
 
 @contextmanager
@@ -294,8 +297,11 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         self._server_contacts: dict[int, dict] = {}
         self._server_metadata_owner: Optional[int] = None
         self._metadata_lock = threading.RLock()
+        self._reconnect_chat_pushes: Optional[list[MaxFrame]] = None
         self._chat_metadata_hydration = _ChatMetadataHydration(self)
         self._code_refresh_lock = threading.Lock()
+        self._login_lock = threading.Lock()
+        self._logout_generation = 0
         self._chat_fetch_ts: dict[int, float] = {}  # троттлинг history-фетча
         self._chat_fetch_anchor: dict[int, int] = {}
         self._last_sms_ts = 0.0  # кулдаун повторных SMS (анти «too many attempts»)
@@ -354,6 +360,13 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         try:
             self._login_token(self.session.token, self.session.token_kind,
                               self.session.device_id, reconnect=True)
+            # The transport can die after LOGIN while the initial cache is
+            # written with automatic reconnect still suspended. Keep the
+            # startup retry available if no worker took over that drop.
+            if not self.client.is_connected and not self.client.is_reconnecting:
+                if self.client.token is None and self.client.auth_end_reason:
+                    raise self._session_end_error()
+                raise MaxNotConnected("Соединение прервалось при восстановлении сессии")
         except Exception as error:
             self.last_restore_error = error
             return False
@@ -434,6 +447,19 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
 
     def _login_token(self, token: str, kind: str, device_id: str, *, reconnect: bool,
                      expected_profile_id: Optional[int] = None) -> None:
+        # Restore and explicit sign-in share one mutable client. Do not queue
+        # a competing login that would replace the first one on completion.
+        if not self._login_lock.acquire(blocking=False):
+            raise ValueError("Вход уже выполняется. Дождитесь завершения текущей попытки.")
+        try:
+            self._login_token_locked(token, kind, device_id, reconnect=reconnect,
+                                     expected_profile_id=expected_profile_id)
+        finally:
+            self._login_lock.release()
+
+    def _login_token_locked(self, token: str, kind: str, device_id: str, *, reconnect: bool,
+                            expected_profile_id: Optional[int]) -> None:
+        generation = self._logout_generation
         token = token.strip()
         if not token:
             raise ValueError("Пустой токен")
@@ -454,6 +480,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             if reconnect or not self.client.is_connected:
                 self.client.connect(device_type="WEB" if kind == "web" else "ANDROID")
             frame = self.client.login(token)
+            if generation != self._logout_generation:
+                raise MaxNotConnected("Вход отменён при выходе из аккаунта")
             if expected_profile_id is not None:
                 actual_profile = frame.decoded.get("profile") if isinstance(frame.decoded, dict) else None
                 if _profile_from_data(actual_profile).id != expected_profile_id:
@@ -466,11 +494,15 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             raise
         finally:
             self.client.auto_reconnect = original_reconnect
-        # Failed LOGINs never write either the candidate token or its device ID.
-        if device_id != self.session.device_id:
-            self.session.set_device_id(device_id)
-        self.session.set_token(token, kind)
-        self.last_restore_error = None
+        # A manual logout may finish between profile refresh and persistence.
+        # Serialize only the local commit with clear_token, never the network.
+        with self._metadata_lock:
+            if generation != self._logout_generation:
+                raise MaxNotConnected("Вход отменён при выходе из аккаунта")
+            if device_id != self.session.device_id:
+                self.session.set_device_id(device_id)
+            self.session.set_token(token, kind)
+            self.last_restore_error = None
 
     def _ingest_login(self, frame, my_id: Optional[int] = None) -> None:
         """Cache decoded LOGIN chats/contacts, without raw ID scans or re-login."""
@@ -530,12 +562,14 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                         previous.pop('lastMessage', None)
                     old_time = _message_time(previous.get("lastMessage"))
                     new_time = _message_time(merged.get("lastMessage"))
-                    if old_time is not None and (deleted_last or new_time is not None and old_time > new_time):
+                    stale_last = old_time is not None and new_time is not None and old_time > new_time
+                    if stale_last or (deleted_last and old_time is not None):
                         merged["lastMessage"] = copy.deepcopy(previous["lastMessage"])
                     known_mark = _own_read_mark(previous, my_id)
                     supplied_mark = _own_read_mark(merged, my_id)
-                    if (not fresh_session and known_mark is not None and supplied_mark is not None
-                            and supplied_mark < known_mark and merged.get('markedAsUnread') is not True):
+                    stale_read = (not fresh_session and known_mark is not None and supplied_mark is not None
+                                  and supplied_mark < known_mark and merged.get('markedAsUnread') is not True)
+                    if stale_read:
                         # The snapshot was built before our newer confirmed read
                         # receipt (ACK50/push130). Only an explicit unread mark
                         # may move the own marker back; keep the newer marker and
@@ -545,6 +579,13 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                         participants[str(my_id)] = known_mark
                         merged['participants'] = participants
                         merged['markedAsUnread'] = previous.get('markedAsUnread') is True
+                    # A delayed history or chat snapshot can have the same read
+                    # mark but predate a delivery. Keep the newer message and
+                    # its count together unless a newer own read supersedes it.
+                    newer_read = supplied_mark is not None and (
+                        supplied_mark > known_mark if known_mark is not None else
+                        old_time is not None and supplied_mark >= old_time)
+                    if stale_read or (stale_last and not fresh_session and not newer_read):
                         cached_row = self.store.get_chat(chat_id)
                         if cached_row is not None:
                             merged['newMessages'] = entry['newMessages'] = cached_row.unread
@@ -587,6 +628,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                     and chat.last_time_ms is not None and chat.last_time_ms < previous.last_time_ms
                     and chat.server_fields is not None):
                 chat.server_fields = chat.server_fields - {"last_time_ms", "last_preview"}
+            if chat.peer_read_mark is not None and self.store.cache_owner != my_id:
+                chat.peer_read_mark = None
             self.store.upsert_chat(chat)
             if chat.peer_user_id is not None:
                 self.store.set_chat_peer(chat.id, chat.peer_user_id)
@@ -626,7 +669,9 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             self.client.logout()
         except Exception:
             pass
-        self.session.clear_token()
+        with self._metadata_lock:
+            self._logout_generation += 1
+            self.session.clear_token()
         # Чистим локальный кэш: иначе при входе другим аккаунтом покажутся
         # старые чаты/контакты. Так «выйти → войти новым» даёт чистый старт.
         self.store.clear_cache()
@@ -1097,7 +1142,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 self._require_history_context(binding)
                 return result
 
-    def open_chat(self, chat_id: int, count: int = 50, force: bool = False) -> list[Message]:
+    def open_chat(self, chat_id: int, count: int = 50, force: bool = False, *,
+                  expected_session=None) -> list[Message]:
         """Read the latest window from the actual last-message timestamp.
 
         Current public web source types opcode49.from as a timestamp and opens
@@ -1107,6 +1153,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         if type(count) is not int or count <= 0:
             raise ValueError("Количество сообщений должно быть положительным целым числом")
         binding = self._history_read_context()
+        if expected_session is not None and binding[2] is not expected_session:
+            raise ValueError("Соединение изменилось до загрузки истории")
         draft = self._history_cache_write(binding, lambda: self._contact_dialog_draft(chat_id, binding))
         if draft is not None:
             with self._metadata_lock:
@@ -1164,11 +1212,12 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             raise ValueError("MAX не вернул время последнего сообщения; курсор истории не подставлен")
         return anchor
 
-    def _cache_history_messages(self, chat_id: int, raw_messages: list[dict]) -> None:
+    def _cache_history_messages(self, chat_id: int, raw_messages: list[dict], *,
+                                update_preview: bool = True) -> None:
         batch = []
         dated = []
         for raw in raw_messages:
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or not message_chat_matches(raw, chat_id):
                 continue
             if (self.store.history_was_cleared(chat_id, _message_time(raw))
                     or self.store.message_was_deleted(chat_id, _strict_id(raw.get('id')))):
@@ -1184,6 +1233,10 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                     self.store.repair_preview_after_removal(chat_id, cached.time_ms)
                 continue  # A server-removed message is never a new visible row or preview.
             message = Message.from_server(chat_id, raw, self.my_id)
+            if message.link and message.link['type'] == 'REPLY':
+                self.store.refresh_message_reply_metadata(chat_id, raw)
+            if message.outgoing and 'cid' in raw:
+                self.store.reconcile_text_echo(chat_id, raw, self.my_id)
             self.store.refresh_message_control_metadata(chat_id, raw)
             self.store.refresh_message_file_metadata(chat_id, raw)
             self.store.refresh_message_photo_metadata(chat_id, raw)
@@ -1192,10 +1245,17 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             if message.has_display_content:
                 batch.append(message)
                 if _message_time(raw) is not None:
-                    dated.append(self.store.message(chat_id, message.id) or message)
+                    cached = self.store.message(chat_id, message.id)
+                    if (cached is not None and not cached.time_confirmed and message.outgoing
+                            and _is_read_int(raw.get('sender')) and _is_read_int(raw.get('id'))
+                            and message.time_ms > 0 and raw.get('deleted') is not True
+                            and raw.get('removed') is not True):
+                        self.store.confirm_message_time(message)
+                        cached = self.store.message(chat_id, message.id)
+                    dated.append(cached or message)
         if batch:
             self.store.insert_messages(batch)
-        if dated:
+        if dated and update_preview:
             latest = max(dated, key=lambda message: message.time_ms)
             if any(attach.type == 'CONTROL' for attach in latest.attaches):
                 cached = self.store.message(chat_id, latest.id)
@@ -1206,6 +1266,64 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             if (previous is None or previous.last_time_ms is None
                     or latest.time_ms >= previous.last_time_ms):
                 self.store.update_chat_preview(chat_id, latest.time_ms, latest.preview)
+
+    def _cache_target_window(self, owner: int, chat_id: int, messages: list[dict]) -> list[Message]:
+        """Return this search window's current rows, even outside the latest 300."""
+        window = [raw for raw in messages if isinstance(raw, dict)
+                  and message_chat_matches(raw, chat_id) and _is_read_int(raw.get('id'))]
+        removed = {raw['id'] for raw in window if raw.get('status') == 'REMOVED'
+                   or raw.get('deleted') is True or raw.get('removed') is True}
+        window = [raw for raw in window if raw.get('status') == 'REMOVED'
+                  or raw['id'] not in removed and _message_time(raw) is not None]
+        self._cache_history_messages(chat_id, window, update_preview=False)
+        # A newer edit or deletion may already have reached the cache while the
+        # request was in flight. Use those rows, never the stale wire bodies.
+        rows = []
+        for identity in dict.fromkeys(raw['id'] for raw in window):
+            if identity not in removed:
+                message = self.store.message(chat_id, identity)
+                if message is not None:
+                    rows.append(message)
+        rows.sort(key=lambda message: message.time_ms)
+        return self.store.visible_history_rows(owner, chat_id, rows)
+
+    def _advances_chat(self, cached, timestamp):
+        """A historical row can be in SQL before either live chat clock sees it."""
+        if cached is None or timestamp is None:
+            return False
+        known = _message_time(self._server_chats.get(cached.id, {}).get('lastMessage'))
+        return ((known is None or timestamp > known)
+                and (cached.last_time_ms is None or timestamp > cached.last_time_ms))
+
+    def _merge_target_frontier(self, owner, chat_id, rows, snapshot, receipt_version):
+        """Adopt a newly observed live message, never a whole search-era chat snapshot."""
+        if not rows or not self._valid_chat_identity_payload(snapshot) or snapshot['id'] != chat_id:
+            return
+        last = snapshot.get('lastMessage')
+        timestamp = _message_time(last)
+        count = snapshot.get('newMessages')
+        if (not self._advances_chat(self.store.get_chat(chat_id), timestamp)
+                or not _is_read_int(last.get('id')) or not message_chat_matches(last, chat_id)
+                or last.get('deleted') is True or last.get('removed') is True or last.get('status') == 'REMOVED'
+                or timestamp != rows[-1].time_ms or type(count) is not int or not 0 <= count < 2**31):
+            return
+        message = next((m for m in rows if m.id == last['id'] and m.time_ms == timestamp), None)
+        if message is None or not self._record_server_last_message(chat_id, last, replay=True):
+            return
+        self.store.update_chat_preview(chat_id, timestamp, message.preview, monotonic=True)
+        current = self._server_chats[chat_id]
+        known = _own_read_mark(current, owner)
+        supplied = _own_read_mark(snapshot, owner)
+        if (receipt_version != self._receipt_version(owner, chat_id)
+                or known is not None and supplied is not None and supplied < known
+                or known is not None and known >= timestamp and count > 0):
+            return  # A receipt supersedes the snapshot's count, even for a newer message.
+        if supplied is not None and (known is None or supplied > known):
+            self._apply_read_receipt(chat_id, owner, supplied, count,
+                                     set_as_unread=snapshot.get('markedAsUnread') is True)
+        else:
+            self.store.set_unread(chat_id, count)
+            current['newMessages'] = count
 
     def open_chat_window(self, chat_id: int, *, from_cursor: int | float, forward: int = 0,
                          backward: int = 50, _read_context=None) -> list[Message]:
@@ -1218,14 +1336,22 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             raise ValueError("Не подтверждено время для окна истории")
         binding = _read_context if _read_context is not None else self._history_read_context()
         client = self._require_history_context(binding)
+        receipt_version = self._receipt_version(binding[0], chat_id)
         result = client.chat_history_window(chat_id, from_cursor=from_cursor,
-                                             forward=forward, backward=backward, get_chat=True)
+                                             forward=forward, backward=backward, get_chat=True,
+                                             expected_session=binding[2])
         if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
             raise ValueError("MAX не вернул структурированную историю сообщений")
         if (isinstance(result.get("chat"), dict)
                 and _strict_id(result["chat"].get("id")) != chat_id):
             raise ValueError("MAX вернул историю другого чата")
         def cache():
+            if forward > 0:
+                # A search window is not a latest-history refresh. Its chat
+                # snapshot may predate an incoming message or a read receipt.
+                rows = self._cache_target_window(binding[0], chat_id, result["messages"])
+                self._merge_target_frontier(binding[0], chat_id, rows, result.get("chat"), receipt_version)
+                return rows
             self.store.ensure_chat(chat_id)
             if isinstance(result.get("chat"), dict):
                 self._remember_chat_info({"chats": [result["chat"]]}, my_id=binding[0])
@@ -1485,6 +1611,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         actual_chat_id = result.get("chatId", requested_chat_id) if isinstance(result, dict) else None
         if (not isinstance(raw, dict) or type(raw.get("id")) is not int
                 or type(actual_chat_id) is not int
+                or not message_chat_matches(raw, actual_chat_id)
                 or (expected_message_id is not None and raw["id"] != expected_message_id)):
             raise MaxWriteOutcomeUnknown("Сервер не подтвердил нужное сообщение. Перед повтором проверьте чат.")
         requested_chat = self.store.get_chat(requested_chat_id)
@@ -1528,7 +1655,10 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         pending.status = "unknown" if unknown else "failed"
         pending.error = str(error) or type(error).__name__
         try:
-            self.store.update_message_by_local_id(pending.local_id, status=pending.status)
+            if not self.store.settle_unsent_message(pending.chat_id, pending.local_id, pending.status):
+                confirmed = self.store.confirmed_local_send(pending.chat_id, pending.local_id)
+                if confirmed is not None:
+                    return confirmed
         except Exception:
             raise MaxWriteOutcomeUnknown("Не удалось сохранить состояние действия. Перед повтором проверьте чат.") from None
         return pending
@@ -1566,29 +1696,50 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             status="pending", local_id=local_id,
             link={'type': 'REPLY', 'messageId': reply_id} if reply_id is not None else None,
         )
+        stored = False
+
         def remember_pending():
-            self.store.insert_message(pending)
+            nonlocal stored
+            if self.store.insert_message(pending) is False:
+                raise ValueError('Не удалось сохранить исходящее сообщение.')
+            stored = True  # insert_message commits before the preview and session checks.
             self.store.update_chat_preview(chat_id, pending.time_ms, text)
-        self._history_cache_write(binding, remember_pending)
-        if callable(on_pending):
-            try:
-                on_pending()  # Display hint for the stored pending row; never alters the send.
-            except Exception:
-                pass
+
+        try:
+            self._history_cache_write(binding, remember_pending)
+        except Exception:
+            if not stored:
+                raise
+            # The transport has not been called. Settle only the original owner's row.
+            with self._metadata_lock, self.store.account_scope(binding[0]):
+                return self._pending_failure(pending, ValueError(
+                    'Сообщение не отправлено. Проверьте соединение и повторите попытку.'))
+        finally:
+            if stored and callable(on_pending):
+                try:
+                    on_pending()
+                except Exception:
+                    pass
+
+        def track_send(cid):
+            self._history_cache_write(binding, lambda: self.store.track_text_send(
+                chat_id, local_id, binding[0], cid))
+
         try:
             self._require_history_context(binding)
             if reply_id is None:
                 res = client.send_message(chat_id, text, peer_user_id=peer,
-                    allow_dialog_fallback=False, expected_session=binding[2])
+                    allow_dialog_fallback=False, on_cid=track_send, expected_session=binding[2])
             else:
                 res = client.reply_to_message(chat_id, reply_id, text, peer_user_id=peer,
-                                              expected_session=binding[2])
+                                              on_cid=track_send, expected_session=binding[2])
             pending = self._message_mutation_commit(binding, lambda: self._accept_message_ack(
                 chat_id, res, local_id=local_id, outgoing=True, binding=binding, notify=False), chat_id)
         except Exception as error:  # noqa: BLE001
             unknown = isinstance(error, MaxWriteOutcomeUnknown)
             try:
-                self._history_cache_write(binding, lambda: self._pending_failure(pending, error, unknown=unknown))
+                pending = self._history_cache_write(binding, lambda: self._pending_failure(
+                    pending, error, unknown=unknown))
             except Exception:
                 # Never write old-owner status into a switched account/cache.
                 pending.status = 'unknown'
@@ -1698,17 +1849,30 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         duration_ms: Optional[int] = None,
         on_progress: Optional[Callable[[float], None]] = None,
         on_pending: Optional[Callable[[], None]] = None,
+        context=None,
     ) -> Message:
         upload_owner = self._upload_owner()
+        owner, client, _epoch = upload_owner
+        if context is not None and (getattr(client, 'authenticated_session', None) is not context
+                                    or context.owner_id != owner):
+            raise MaxUploadError(MEDIA_TARGET_CHANGED)
         local_id = str(uuid.uuid4())
         pending = Message(
-            chat_id=chat_id, sender=self.my_id, text=text,
+            chat_id=chat_id, sender=owner, text=text,
             time_ms=int(time.time() * 1000), outgoing=True,
             status="pending", local_id=local_id,
-            attaches=[Attach(type=kind.value, local_path=path, duration_ms=duration_ms)],
+            attaches=[Attach(type=kind.value, local_path=path, duration_ms=duration_ms,
+                             file_name=ntpath.basename(path) if kind == AttachKind.FILE and path else None)],
         )
-        self.store.insert_message(pending)
-        self.store.update_chat_preview(chat_id, pending.time_ms, pending.preview)
+
+        def remember_pending():
+            self.store.insert_message(pending)
+            self.store.update_chat_preview(chat_id, pending.time_ms, pending.preview)
+
+        if context is None:
+            remember_pending()
+        else:
+            self._history_cache_write((owner, client, context), remember_pending)
         if callable(on_pending):
             try:
                 on_pending()  # Display hint for the stored pending row; never alters the send.
@@ -1716,13 +1880,18 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 pass
         try:
             with _upload_source(path, kind, self._log_debug) as source:
+                self._require_upload_owner(upload_owner)
                 attach = upload_and_build_attach(
-                    self.client, source, kind, duration_ms=duration_ms, on_progress=on_progress
+                    client, source, kind, duration_ms=duration_ms, on_progress=on_progress
                 )
             self._wait_upload_session(upload_owner)
+            session = getattr(client, 'authenticated_session', None)
+            if context is not None and session is None:
+                raise MaxUploadError(MEDIA_TARGET_CHANGED)
             is_group = self._prime_peer(chat_id)
-            res = self.client.send_message(
-                chat_id, text, attaches=[attach], allow_dialog_fallback=not is_group
+            self._require_upload_owner(upload_owner)
+            res = client.send_message(
+                chat_id, text, attaches=[attach], allow_dialog_fallback=not is_group, expected_session=session
             )
             pending = self._accept_message_ack(chat_id, res, local_id=local_id, outgoing=True)
         except MaxWriteOutcomeUnknown as error:
@@ -1763,20 +1932,25 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         self, chat_id: int, path: str, duration_ms: Optional[int] = None,
         on_progress: Optional[Callable[[float], None]] = None,
         on_pending: Optional[Callable[[], None]] = None,
+        *, context=None,
     ) -> Message:
         return self.send_media(
             chat_id, path, AttachKind.AUDIO, duration_ms=duration_ms, on_progress=on_progress,
-            on_pending=on_pending,
+            on_pending=on_pending, context=context,
         )
 
     # ───────────────────────── download ─────────────────────────
 
     def resolve_attach_url(self, attach: Attach, chat_id: int, message_id: int) -> Optional[str]:
         """Получить актуальный URL вложения (видео — opcode 83, остальное — 88)."""
-        if attach.url:
-            return attach.url
-        if attach.base_url:
-            return attach.base_url
+        if attach.deleted:
+            return None
+        if attach.is_video:
+            direct = explicit_media_url(attach.url) or explicit_media_url(attach.base_url)
+            if direct:
+                return direct
+        elif attach.url or attach.base_url:
+            return attach.url or attach.base_url
         if attach.file_id is None:
             return None
         try:
@@ -1836,6 +2010,13 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                             and not record['flags'] & 512):
                         continue
                     names = record.get('names') if isinstance(record, dict) else None
+                    profile_name = None
+                    if (isinstance(names, list) and type(record.get('id')) is int
+                            and record['id'] == contact.id):
+                        profiles = [row for row in names if isinstance(row, dict) and row.get('type') == 'ONEME']
+                        if len(profiles) == 1:
+                            profile_name = _person_name({key: profiles[0].get(key)
+                                                         for key in ('firstName', 'lastName', 'name')})
                     # Repair only the exact former stringify(names) artifact
                     # backed by this same owner's actual same-ID record. A
                     # normal alias or an unmatched repr-like string is retained.
@@ -1853,15 +2034,17 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                     projected.append(Contact(
                         id=contact.id, name=name, phone=_clean_name(contact.phone),
                         avatar_url=contact.avatar_url if isinstance(contact.avatar_url, str) else None,
-                        is_verified=contact.is_verified, server_fields=contact.server_fields))
-                needle = (_clean_name(query) or '').casefold()
+                        is_verified=contact.is_verified, server_fields=contact.server_fields,
+                        profile_name=profile_name))
+                needle = (_clean_name(' '.join(query.split()) if isinstance(query, str) else '') or '').casefold()
                 if needle:
                     # A number typed as 8 (900) 000-00-01 or a name written with
                     # the other yo/ye letter is the same saved contact.
                     from .search_service import contact_matches
                     projected = [contact for contact in projected if needle in contact.display.casefold()
                                  or needle in (contact.phone or '').casefold()
-                                 or contact_matches(needle, contact.display, contact.phone)]
+                                 or contact_matches(needle, contact.display, contact.phone,
+                                                    profile_name=contact.profile_name)]
                 projected.sort(key=lambda contact: (contact.display.casefold(), contact.id))
                 if self.my_id != owner or self.store.cache_owner != owner:
                     raise ValueError('Аккаунт изменился во время чтения контактов')
@@ -2654,9 +2837,21 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 return
         except ValueError:
             return
+
+        def apply():
+            # The reader can already deliver events for the new session while
+            # its LOGIN snapshot is still waiting for the metadata lock.
+            pending = getattr(self, '_reconnect_chat_pushes', None)
+            if (pending is not None and binding[1].is_reconnecting
+                    and frame.opcode in (128, 130, 135, 142, 155, 156)):
+                pending.append(frame)
+                return None
+            return self._apply_account_push(frame, binding)
+
         try:
-            delivery, changed, message_change = self._history_cache_write(
-                binding, lambda: self._apply_account_push(frame, binding))
+            result = self._history_cache_write(binding, apply)
+            if result is None:
+                return
             self._require_history_context(binding)
         except ValueError:
             try:
@@ -2664,6 +2859,10 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             except ValueError:
                 return
             raise  # Preserve validation errors from the current account's DTO.
+        self._publish_chat_push(frame, binding, result)
+
+    def _publish_chat_push(self, frame, binding, result):
+        delivery, changed, message_change = result
         if frame.opcode == 128:
             self._schedule_chat_identity(binding, changed)
         elif frame.opcode == 135:
@@ -2719,7 +2918,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         return self._history_cache_write(binding, lambda: {
             identity: self.store.message(event.chat_id, identity) for identity in event.message_ids})
 
-    def _inline_message_chat(self, data, message, binding, previous):
+    def _inline_message_chat(self, data, message, binding, previous, fresh_count):
         from .conversation_info_service import _peer, ConversationUnavailable
         raw = data.get('chat')
         if not self._valid_chat_identity_payload(raw) or raw['id'] != message.chat_id:
@@ -2738,8 +2937,6 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 _peer(cached, merged, binding[0])
             except ConversationUnavailable:
                 return False
-        fresh_count = (previous is None and (cached is None or cached.last_time_ms is None
-                                            or message.time_ms >= cached.last_time_ms))
         known_mark = _own_read_mark(self._server_chats.get(message.chat_id, {}), binding[0])
         supplied_mark = _own_read_mark(merged, binding[0])
         # Same rule as _remember_chat_info: a snapshot older than our confirmed
@@ -2747,7 +2944,12 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         # authoritative, so this delivery is counted by the ordinary increment.
         stale_read = (known_mark is not None and supplied_mark is not None
                       and supplied_mark < known_mark and merged.get('markedAsUnread') is not True)
-        authoritative_count = (fresh_count and not stale_read
+        # Only an explicit lastMessage dates the inline count. A partial
+        # identity payload need not carry lastMessage at all.
+        inline_time = _message_time(raw.get('lastMessage'))
+        stale_last = (inline_time is not None and inline_time < message.time_ms
+                      and (supplied_mark is None or supplied_mark < message.time_ms))
+        authoritative_count = (fresh_count and not stale_read and not stale_last
                                and type(raw.get('newMessages')) is int and raw['newMessages'] >= 0)
         if not authoritative_count:
             if cached is not None:
@@ -2796,6 +2998,15 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                     and ('unread' not in data or data['unread'] is not None)
                     and self._apply_read_receipt(chat_id, binding[0], data.get('mark'),
                         data.get('unread'), set_as_unread=data.get('setAsUnread', False))):
+                return None, (chat_id,), None
+            # A peer receipt must match the exact cached DIALOG recipient.
+            # Its unread count and setAsUnread belong to that other account.
+            mark = _message_time({'time': data.get('mark')})
+            if (chat_id not in (None, 0) and user_id not in (None, binding[0])
+                    and 'postId' not in data and data.get('setAsUnread', False) is False
+                    and mark is not None and mark > 0
+                    and ('unread' not in data or type(data['unread']) is int and 0 <= data['unread'] < 2**31)
+                    and self.store.advance_peer_read_mark(chat_id, user_id, mark)):
                 return None, (chat_id,), None
             return None, (), None
         if frame.opcode == 155:
@@ -2876,14 +3087,35 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         if previous is None and data['message'].get('status') == 'REMOVED':
             return None, (), None  # A removed message is never a new visible arrival.
         cached_chat = self.store.get_chat(msg.chat_id)
-        fresh_count = (previous is None and (cached_chat is None or cached_chat.last_time_ms is None
-                                            or msg.time_ms >= cached_chat.last_time_ms))
-        inline_count = self._inline_message_chat(data, msg, binding, previous)
+        snapshot = self._server_chats.get(msg.chat_id, {})
+        mark = _own_read_mark(snapshot, binding[0])
+        # A confirmed own receipt can arrive before the body it covers.
+        already_read = (mark is not None and mark >= msg.time_ms
+                        and self._receipt_version(binding[0], msg.chat_id) > 0)
+        fresh_count = (not already_read and (cached_chat is None or cached_chat.last_time_ms is None
+                                             or msg.time_ms >= cached_chat.last_time_ms))
+        if previous is not None:
+            # History can cache the body and SQL preview before a live count.
+            # Once the server snapshot has both this message and a count,
+            # another copy of the same push cannot overwrite it.
+            last = snapshot.get('lastMessage')
+            known_time = _message_time(last)
+            missing_count = (known_time is None or known_time < msg.time_ms or
+                             (known_time == msg.time_ms and last.get('id') == msg.id
+                              and 'newMessages' not in snapshot))
+            fresh_count = (fresh_count and missing_count and previous.time_ms == msg.time_ms
+                           and previous.status == 'sent' and data['message'].get('status') != 'REMOVED'
+                           and (mark is None or mark < msg.time_ms))
+        inline_count = self._inline_message_chat(data, msg, binding, previous, fresh_count)
         self.store.ensure_chat(msg.chat_id)
         if fresh_count and type(data.get('unread')) is int and data['unread'] >= 0:
             self.store.set_unread(msg.chat_id, data['unread'])
             inline_count = True
-        inserted = self.store.insert_message(msg)
+        if msg.outgoing and 'cid' in data['message']:
+            msg = self.store.reconcile_text_echo(msg.chat_id, data['message'], binding[0]) or msg
+        # A local echo replaces the unsent row. The timeline reloads once,
+        # including when an earlier partial copy lacked its client id.
+        inserted = msg.local_id is not None or self.store.insert_message(msg)
         cached = msg if inserted else self.store.apply_message_ack(
             msg.chat_id, data["message"], my_id=binding[0],
             outgoing=msg.outgoing if 'sender' in data['message'] else None, replay=True)
@@ -2897,7 +3129,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         else:
             self.store.update_chat_preview(
                 msg.chat_id, cached.time_ms, cached.preview,
-                inc_unread=int(inserted and not cached.outgoing and not inline_count), monotonic=True)
+                inc_unread=int(inserted and not cached.outgoing and not inline_count and not already_read),
+                monotonic=True)
         if msg.chat_id in self._server_chats:
             # Folder badges consume the canonical projection, not only SQL.
             self._server_chats[msg.chat_id]['newMessages'] = self.store.get_chat(msg.chat_id).unread
@@ -2922,6 +3155,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         sender, time_ms = m.get('sender'), _message_time(m)
         update_time_ms = _message_time({'time': m.get('updateTime')})
         if (not all(_is_read_int(value) for value in (chat_id, msg_id)) or time_ms is None
+                or not message_chat_matches(m, chat_id)
                 or m.get('type') not in ('USER', 'CHANNEL', 'CHANNEL_ADMIN')
                 or ('sender' in m and not _is_read_int(sender))
                 or ('updateTime' in m and update_time_ms is None)):
@@ -2931,22 +3165,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 or any(not isinstance(attach, dict) for attach in attaches)):
             return None
         parsed = Message.from_server(chat_id, m, self.my_id)
-        if not parsed.has_display_content:
-            return None
-
-        return Message(
-            chat_id=chat_id,
-            id=msg_id,
-            sender=sender,
-            text=text,
-            time_ms=time_ms,
-            outgoing=(self.my_id is not None and sender == self.my_id),
-            attaches=server_attaches(m),
-            reaction_info=parse_reaction_info(m.get('reactionInfo')),
-            link=parse_message_link(m.get('link')),
-            update_time_ms=update_time_ms,
-            forwarded=parsed.forwarded,
-        )
+        return parsed if parsed.has_display_content else None
 
     def _on_reauthenticated(self, source_client, frame, context):
         """Consume reconnect LOGIN; no extra LOGIN or synchronous metadata RPC."""
@@ -2961,7 +3180,27 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             self._ingest_login(frame, my_id=context.owner_id)
             self._chat_fetch_ts.clear()
             self._chat_fetch_anchor.clear()
-        self._history_cache_write(binding, ingest)
+            # Apply only this session's early events in arrival order, on top
+            # of the server's new baseline. Keep UI callbacks outside both locks.
+            self._require_history_context(binding)
+            pending = getattr(self, '_reconnect_chat_pushes', None)
+            self._reconnect_chat_pushes = None
+            applied = []
+            for push in pending or ():
+                if push.auth_context is not context:
+                    continue
+                self._require_history_context(binding)
+                try:
+                    applied.append((push, self._apply_account_push(push, binding)))
+                except Exception:
+                    continue  # As in the reader, isolate a malformed event.
+            return applied
+        for push, result in self._history_cache_write(binding, ingest):
+            self._require_history_context(binding)
+            try:
+                self._publish_chat_push(push, binding, result)
+            except Exception:
+                pass  # A subscriber error must not abort the reconnect.
         self._require_history_context(binding)
         ids = self._history_cache_write(binding, lambda: [chat.id for chat in self.store.list_chats()])
         self._schedule_chat_identity(binding, ids)
@@ -2969,27 +3208,33 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             for chat in _chat_entries({"chats": frame.decoded.get("chats")}):
                 identity = _strict_id(chat.get("id"))
                 if identity is not None:
-                    self.on_chat_changed(identity)
-        self._on_state(ConnectionState.CONNECTED)
+                    self._require_history_context(binding)
+                    try:
+                        self.on_chat_changed(identity)
+                    except Exception:
+                        pass  # A failed UI subscriber cannot invalidate LOGIN.
+        # A callback may have logged out or switched accounts.
+        self._require_history_context(binding)
+        try:
+            self._on_state(ConnectionState.CONNECTED)
+        except Exception:
+            pass  # Match the transport's isolation of state subscribers.
         return True
 
     def _on_state(self, state: ConnectionState) -> None:
         if state != ConnectionState.CONNECTED:
+            self._reconnect_chat_pushes = None
             self._clear_incoming_calls()
             worker = getattr(self, '_chat_metadata_hydration', None)
             if worker is not None:
                 worker.invalidate()
         elif getattr(self.client, "authenticated_session", None) is None:
+            self._reconnect_chat_pushes = [] if getattr(self.client, 'is_reconnecting', False) is True else None
             return  # INIT opened a transport; reconnect LOGIN/cache is not confirmed yet.
         if self.on_state_changed:
             self.on_state_changed(state)
 
-    def _on_auth_invalid(self) -> None:
-        """Report an ended or rejected session without deleting the saved credential."""
-        self._clear_incoming_calls()
-        worker = getattr(self, '_chat_metadata_hydration', None)
-        if worker is not None:
-            worker.invalidate()
+    def _session_end_error(self) -> MaxLoginFailed:
         ended = getattr(self.client, 'auth_end_reason', None) == 'server_logout'
         code = getattr(self.client, 'auth_end_code', None)
         error = MaxLoginFailed("Сервер MAX завершил сессию" if ended
@@ -2997,7 +3242,15 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         # server_logout: push LOGOUT 20; login_rejected: reconnect LOGIN refused.
         error.reason = 'server_logout' if ended else 'login_rejected'
         error.server_code = code if isinstance(code, str) else None
-        self.last_restore_error = error
+        return error
+
+    def _on_auth_invalid(self) -> None:
+        """Report an ended or rejected session without deleting the saved credential."""
+        self._clear_incoming_calls()
+        worker = getattr(self, '_chat_metadata_hydration', None)
+        if worker is not None:
+            worker.invalidate()
+        self.last_restore_error = self._session_end_error()
         self.client.close()
         if self.on_auth_invalid:
             self.on_auth_invalid()
@@ -3380,6 +3633,22 @@ def _is_verification_contact(contact) -> bool:
             or _verification_link(contact.get("username")))
 
 
+def _dialog_peer_read_mark(raw, owner, peer):
+    """Read only the unambiguous other participant's timestamp from a DIALOG."""
+    values = raw.get('participants')
+    if (raw.get('type') != 'DIALOG' or _strict_id(raw.get('id')) in (None, 0)
+            or type(owner) is not int or type(peer) is not int or peer == owner
+            or not isinstance(values, dict)):
+        return None
+    marks = {}
+    for key, value in values.items():
+        identity = _strict_id(key)
+        if identity not in (owner, peer) or identity in marks or _message_time({'time': value}) is None:
+            return None
+        marks[identity] = value
+    return marks[peer] if marks.get(peer, 0) > 0 else None
+
+
 def _own_read_mark(raw, owner) -> Optional[int | float]:
     """Own participant read marker of one chat DTO, for either key spelling."""
     participants = raw.get('participants') if isinstance(raw, dict) else None
@@ -3488,6 +3757,7 @@ def _extract_chats(info: dict, my_id: Optional[int] = None) -> list[Chat]:
                 avatar_url=_str(mm.get("avatar") or mm.get("photo")),
                 is_group=is_group,
                 peer_user_id=peer,
+                peer_read_mark=_dialog_peer_read_mark(mm, my_id, peer),
                 chat_type=type_str.upper() if type_str else None,
                 is_channel=type_str == "channel",
                 unread=unread,

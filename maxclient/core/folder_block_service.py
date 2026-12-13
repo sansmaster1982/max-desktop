@@ -6,6 +6,7 @@ import threading
 import uuid
 
 from ..protocol.client import AuthenticatedSession, MaxError, MaxWriteNotStarted, MaxWriteOutcomeUnknown
+from .contact_writes import contact_writes
 from ..protocol.folder_contracts import (
     ALL_FOLDER, contact_dto, folder_dto, folder_ids, folder_payload, folder_title, int64,
 )
@@ -429,6 +430,12 @@ class FolderBlockServiceMixin:
         if context is not None and contact_id != context.peer_id:
             raise ValueError('Идентификатор контакта не совпадает с карточкой')
         owner = self._confirmed_profile_id()
+        key = owner, contact_id
+        with self._metadata_lock:
+            writes = contact_writes(self)
+            pending = writes.blocks.get(key)
+            if pending and pending.get('inflight'):
+                pending = None  # A read started before dispatch finished cannot confirm it.
         result = (self.client.contact_info([contact_id]) if context is None else
                   context.source_client.contact_info([contact_id], expected_session=context.session_context))
         if context is not None:
@@ -442,18 +449,32 @@ class FolderBlockServiceMixin:
             raise ValueError('MAX не подтвердил идентификатор контакта')
         contact = matching[0]
         self._assert_action_owner(owner)
-        if context is None:
+
+        def remember():
+            prior = self._server_contacts.get(contact_id, {})
+            if (pending and int64(prior.get('updateTime'))
+                    and prior['updateTime'] > contact['updateTime']):
+                raise ValueError('MAX вернул устаревшие сведения контакта')
             self._remember_contact_info({'contacts': [contact]})
+
+        if context is None:
+            with self._metadata_lock:
+                self._assert_action_owner(owner)
+                remember()
         else:
-            self._history_cache_write(cached[0], lambda: self._remember_contact_info({'contacts': [contact]}))
+            self._history_cache_write(cached[0], remember)
             self._require_conversation_contact(context)
         # Current U.status maps an absent optional status to null/normal.
         blocked = contact.get('status') == 'BLOCKED'
         with self._metadata_lock:
-            pending = getattr(self, '_pending_contact_write', None)
-            if pending and pending == {'owner': owner, 'id': contact_id, 'blocked': blocked}:
-                self._pending_contact_write = None
+            if (pending and writes.blocks.get(key) is pending and pending['blocked'] == blocked):
+                del writes.blocks[key]
         return {'contactId': contact_id, 'blocked': blocked, 'contact': contact}
+
+    def has_pending_contact_write(self, contact_id):
+        """Cached gate shared with the settings panel, keyed to this account."""
+        with self._metadata_lock:
+            return contact_writes(self).pending((self.my_id, contact_id))
 
     def block_contact(self, contact_id):
         return self._contact_block_action(contact_id, True)
@@ -475,19 +496,19 @@ class FolderBlockServiceMixin:
             owner = self._confirmed_profile_id()
             if contact_id == owner:
                 raise ValueError('Нельзя изменить блокировку собственного профиля')
-            profile_pending = getattr(self, '_pending_contact_profile_write', None)
-            if profile_pending and profile_pending.get('owner') == owner:
+            key = owner, contact_id
+            writes = contact_writes(self)
+            if key in writes.profiles:
                 raise MaxWriteOutcomeUnknown('Предыдущее изменение контакта ещё не подтверждено. Откройте его карточку и проверьте состояние.')
             state = (self.get_contact_block_status(contact_id) if context is None else
                      self.get_contact_block_status(contact_id, context=context))
-            pending = getattr(self, '_pending_contact_write', None)
-            if pending and pending['owner'] == owner:
+            if writes.pending(key):
                 raise MaxWriteOutcomeUnknown('Предыдущее изменение блокировки ещё не подтверждено. Обновите статус.')
             if state['blocked'] == blocked:
                 snapshot = self.list_blocked_contacts() if context is None else self.list_blocked_contacts(context=context)
                 if context is not None and not blocked and any(item['id'] == contact_id for item in snapshot['contacts']):
                     with self._metadata_lock:
-                        self._pending_contact_write = {'owner': owner, 'id': contact_id, 'blocked': blocked}
+                        writes.blocks[key] = {'owner': owner, 'id': contact_id, 'blocked': blocked}
                     return {'accepted': False, 'pending': True, 'contactId': contact_id,
                             'blocked': None, 'snapshot': snapshot, 'context': context}
                 return {'accepted': False, 'pending': False, 'unchanged': True,
@@ -497,9 +518,11 @@ class FolderBlockServiceMixin:
             self._assert_action_owner(owner)
             if context is not None:
                 self._require_conversation_contact(context)
-            pending = {'owner': owner, 'id': contact_id, 'blocked': blocked}
+            pending = {'owner': owner, 'id': contact_id, 'blocked': blocked, 'inflight': True}
             with self._metadata_lock:
-                self._pending_contact_write = pending
+                if writes.pending(key):
+                    raise MaxWriteOutcomeUnknown('Предыдущее изменение блокировки ещё не подтверждено. Обновите статус.')
+                writes.blocks[key] = pending
             operation_started = False
             try:
                 if context is not None:
@@ -512,23 +535,26 @@ class FolderBlockServiceMixin:
                     method(contact_id, expected_session=context.session_context)
             except MaxWriteNotStarted:
                 with self._metadata_lock:
-                    if getattr(self, '_pending_contact_write', None) is pending:
-                        self._pending_contact_write = None
+                    if writes.blocks.get(key) is pending:
+                        del writes.blocks[key]
                 raise
             except MaxWriteOutcomeUnknown:
                 raise
             except MaxError:
                 with self._metadata_lock:
-                    if getattr(self, '_pending_contact_write', None) is pending:
-                        self._pending_contact_write = None
+                    if writes.blocks.get(key) is pending:
+                        del writes.blocks[key]
                 raise
             except Exception:
                 if context is not None and not operation_started:
                     with self._metadata_lock:
-                        if getattr(self, '_pending_contact_write', None) is pending:
-                            self._pending_contact_write = None
+                        if writes.blocks.get(key) is pending:
+                            del writes.blocks[key]
                     raise
                 raise MaxWriteOutcomeUnknown('Результат изменения блокировки неизвестен. Обновите статус.') from None
+            finally:
+                with self._metadata_lock:
+                    pending['inflight'] = False
             try:
                 self._assert_action_owner(owner)
                 state = (self.get_contact_block_status(contact_id) if context is None else
@@ -543,7 +569,7 @@ class FolderBlockServiceMixin:
             matched = state['blocked'] == blocked and not conflict
             if not matched:
                 with self._metadata_lock:
-                    self._pending_contact_write = pending
+                    writes.blocks[key] = pending
             return {'accepted': True, 'pending': not matched, 'contactId': contact_id,
                     'blocked': state['blocked'] if not conflict else None, 'snapshot': snapshot,
                     **({'context': context} if context is not None else {})}

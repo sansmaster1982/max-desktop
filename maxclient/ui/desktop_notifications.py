@@ -11,7 +11,7 @@ from ..core.notifications import NotificationPolicy
 
 
 class MessageToast(QFrame):
-    opened = Signal(int)
+    opened = Signal(object)  # Chat ids can exceed a signed 32-bit Qt int.
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
@@ -93,8 +93,12 @@ class DesktopNotifications(QObject):
                     else self.service.store.get_chat(message.chat_id))
             preferences = (self.preferences.read(context=context) if context is not None
                            else self.preferences.read())
-            active_chat = (self.window._current_chat_id
-                           if self.window._workspace_pages.currentWidget() == self.window.splitter else None)
+            # A search result keeps its own history window. New arrivals are
+            # not visible there even when this chat has foreground focus.
+            view = getattr(self.window, 'chat_view', None)
+            showing_latest = (self.window._workspace_pages.currentWidget() == self.window.splitter
+                              and getattr(view, '_history_target', None) is None)
+            active_chat = self.window._current_chat_id if showing_latest else None
             notice = self.policy.decide(
                 message, chat, preferences, now_ms=int(time.time() * 1000),
                 local_enabled=bool(self.settings.notifications), opened_chat=active_chat,

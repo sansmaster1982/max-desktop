@@ -1,5 +1,5 @@
 # MAX Desktop — зависимости рантайма
-PySide6>=6.6          # Qt: GUI + QtMultimedia (видео/голос). Тянет Essentials и Addons.
+PySide6>=6.8          # Qt: GUI + QtMultimedia (видео/голос). Тянет Essentials и Addons.
 msgpack>=1.0          # сериализация payload протокола MAX
 websocket-client>=1.6 # WEB-сессия через официальный WSS с проверкой TLS
 qrcode>=7.4           # локальное отображение серверного QR-вызова входа

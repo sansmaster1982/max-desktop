@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from ..protocol.client import AuthenticatedSession
 from ..protocol.conversation_contracts import parse_common_chats, explicit_media_url
+from .contact_writes import contact_writes
 from .models import Chat, file_message_schedule
 from .conversation_action_capabilities import conversation_action_capabilities
 
@@ -105,10 +106,12 @@ class ConversationInfoServiceMixin:
         state = dict(reader(context)) if callable(reader) else {'context': context, 'pending': False}
         with self._metadata_lock:
             folder = getattr(self, '_pending_folder_write', None)
-            contact = getattr(self, '_pending_contact_write', None)
+            writes = contact_writes(self)
+            key = context.owner_id, context.peer_id
             extra = {'folders': bool(folder and folder.get('owner') == context.owner_id),
-                     'block': bool(contact and contact.get('owner') == context.owner_id)}
-            pending_elsewhere = extra['block'] and contact.get('id') != context.peer_id
+                     'block': writes.pending(key)}
+            # A profile mutation requires the card's full readback validator.
+            pending_elsewhere = key in writes.profiles
         state['menu_pending'] = extra
         state['pending_elsewhere'] = pending_elsewhere
         if pending_elsewhere:
@@ -141,7 +144,7 @@ class ConversationInfoServiceMixin:
                             if before.get('lifecycle_pending') else None)
         if before['menu_pending']['folders']:
             self.get_conversation_folders(context)
-        # Other readbacks may have settled/replaced an owner-wide contact
+        # Other readbacks may have settled/replaced a contact
         # record. Only its actual target can establish that write's outcome.
         current = self.conversation_action_status(context)
         if current['menu_pending']['block'] and not current['pending_elsewhere']:

@@ -14,6 +14,7 @@ from ..protocol.client import AuthenticatedSession, MaxError, MaxWriteNotStarted
 from ..protocol.contact_create_contracts import contact_name, created_contact
 from ..protocol.folder_contracts import int64
 from ..protocol.direct_dialog_contracts import direct_dialog_id, direct_dialog_record, direct_dialog_reply
+from .contact_writes import contact_writes
 from .models import Chat
 
 
@@ -232,10 +233,7 @@ class ContactProfileServiceMixin:
         binding, cached, raw = self._contact_profile_cache(context)
         from .service import _person_name, _server_avatar_url, _has_contact_flag
         with self._metadata_lock:
-            pending = getattr(self, '_pending_contact_profile_write', None)
-            other = getattr(self, '_pending_contact_write', None)
-            pending = bool(pending and pending['owner'] == binding[0]
-                           or other and other['owner'] == binding[0])
+            pending = contact_writes(self).pending((binding[0], context.contact_id))
             observed = getattr(self, '_contact_profile_observations', {}).get((binding[0], context.contact_id))
         try:
             typed = created_contact(raw)
@@ -383,8 +381,16 @@ class ContactProfileServiceMixin:
     def _read_contact_profile(self, context, *, allow_stale_for_navigation=False,
                               allow_equivalent_cached=False):
         binding, _, _ = self._contact_profile_cache(context)
-        pending_at_read = self._history_cache_write(
-            binding, lambda: getattr(self, '_pending_contact_profile_write', None))
+        key = binding[0], context.contact_id
+        writes = contact_writes(self)
+        def recoverable_records():
+            # A navigation read that started during dispatch cannot settle a
+            # mutation just because the writer returned before the reader.
+            profile, block = writes.profiles.get(key), writes.blocks.get(key)
+            return (None if profile and profile.get('inflight') else profile,
+                    None if block and block.get('inflight') else block)
+
+        pending_at_read, block_at_read = self._history_cache_write(binding, recoverable_records)
         try:
             data = binding[1].contact_info([context.contact_id], expected_session=binding[2])
         except Exception:
@@ -409,11 +415,11 @@ class ContactProfileServiceMixin:
             nonlocal failure_reason, clock, semantic, differences, confirmed_rename
             prior = self._server_contacts.get(context.contact_id, {})
             actual = raw
-            pending = getattr(self, '_pending_contact_profile_write', None)
+            pending = writes.profiles.get(key)
             if allow_stale_for_navigation is not True and pending_at_read and 'rename_ack' in pending_at_read:
                 try:
                     if (pending is not pending_at_read
-                            or getattr(self, '_pending_contact_write', None) is not None):
+                            or key in writes.blocks):
                         raise ValueError('Подтверждение контакта изменилось')
                     merged = _confirmed_older_rename(raw, prior, pending, binding)
                 except ValueError:
@@ -444,9 +450,7 @@ class ContactProfileServiceMixin:
                             semantic = 'conflict' if differences else 'match'
                         except ValueError:
                             pass
-                        if (semantic == 'match'
-                                and getattr(self, '_pending_contact_profile_write', None) is None
-                                and getattr(self, '_pending_contact_write', None) is None):
+                        if semantic == 'match' and not writes.pending(key):
                             if observations is None:
                                 self._contact_profile_observations = observations = {}
                             observations[(binding[0], context.contact_id)] = _ContactObservation(
@@ -461,9 +465,8 @@ class ContactProfileServiceMixin:
             if observations is None:
                 self._contact_profile_observations = observations = {}
             observations[(binding[0], context.contact_id)] = _ContactObservation(binding[2], copy.deepcopy(actual))
-            pending = getattr(self, '_pending_contact_profile_write', None)
-            if (pending and pending['owner'] == binding[0] and pending['id'] == context.contact_id
-                    and not pending['inflight'] and _matches(actual, pending)):
+            if (pending and pending is pending_at_read and not pending['inflight']
+                    and _matches(actual, pending)):
                 if pending['action'] == 'ADD':
                     # A confirmed explicit ADD may restore a locally hidden row.
                     # Unsolicited membership/metadata refreshes cannot do so.
@@ -474,15 +477,14 @@ class ContactProfileServiceMixin:
                     if dialog is not None:
                         from .service import _person_name
                         self.store.set_confirmed_contact_chat_title(dialog.id, _person_name(actual))
-                self._pending_contact_profile_write = None
+                del writes.profiles[key]
             if raw.get('status') == 'REMOVED' and 'flags' in raw and not raw['flags'] & 512:
                 self.store.delete_contact(context.contact_id)
                 self._invalidate_contacts()
             # Also permit GET-only recovery of existing Info block pending state.
-            other = getattr(self, '_pending_contact_write', None)
-            if (other and other == {'owner': binding[0], 'id': context.contact_id,
-                                   'blocked': raw.get('status') == 'BLOCKED'}):
-                self._pending_contact_write = None
+            if (block_at_read and writes.blocks.get(key) is block_at_read
+                    and block_at_read['blocked'] == (raw.get('status') == 'BLOCKED')):
+                del writes.blocks[key]
         try:
             self._history_cache_write(binding, remember)
         except Exception:
@@ -506,34 +508,9 @@ class ContactProfileServiceMixin:
         if not lock.acquire(blocking=False):
             raise ValueError('Дождитесь текущего изменения контакта')
         try:
-            self._recheck_pending_contact_elsewhere(context)
             return self._read_contact_profile(context, allow_equivalent_cached=True)
         finally:
             lock.release()
-
-    def _recheck_pending_contact_elsewhere(self, context):
-        """One unresolved contact write disables every card of this owner.
-
-        «Проверить состояние» on any of them therefore reads that write's own
-        target with the same GET-only32 as its card. Nothing is resent; the
-        record clears only on that contact's matching state.
-        """
-        binding, _, _ = self._contact_profile_cache(context)
-
-        def targets():
-            found = []
-            for name in ('_pending_contact_profile_write', '_pending_contact_write'):
-                pending = getattr(self, name, None)
-                if (isinstance(pending, dict) and pending.get('owner') == binding[0]
-                        and pending.get('inflight') is not True and int64(pending.get('id'))
-                        and pending['id'] != context.contact_id and pending['id'] not in found):
-                    found.append(pending['id'])
-            return found
-        for identity in self._history_cache_write(binding, targets):
-            try:
-                self._read_contact_profile(ContactContext(*binding, identity), allow_equivalent_cached=True)
-            except Exception:
-                pass  # Still unresolved: every card keeps reporting it.
 
     def rename_contact_profile(self, context, first_name, last_name=''):
         first = contact_name(first_name, required=True)
@@ -573,10 +550,8 @@ class ContactProfileServiceMixin:
             raise ValueError('Дождитесь текущего изменения контакта')
         try:
             self._contact_profile_cache(context)
-            # Keep a previous owner's unknown record intact through account
-            # switches. A new action may not overwrite its recovery evidence.
-            if getattr(self, '_pending_contact_profile_write', None) is not None:
-                raise MaxWriteOutcomeUnknown(UNKNOWN)
+            key = binding[0], context.contact_id
+            writes = contact_writes(self)
             before = self.contact_snapshot(context)
             if before['pending']:
                 raise MaxWriteOutcomeUnknown(UNKNOWN)
@@ -589,8 +564,7 @@ class ContactProfileServiceMixin:
             pending = {'owner': binding[0], 'id': context.contact_id, 'action': action,
                        'payload': payload, 'inflight': True}
             def reserve():
-                if (getattr(self, '_pending_contact_profile_write', None) is not None
-                        or getattr(self, '_pending_contact_write', None) is not None):
+                if writes.pending(key):
                     raise MaxWriteOutcomeUnknown(UNKNOWN)
                 current = self.contact_snapshot(context)
                 if not current['availability'][capability]:
@@ -599,7 +573,7 @@ class ContactProfileServiceMixin:
                 if action == 'UPDATE':
                     pending['rename_before'] = copy.deepcopy(observation.canonical)
                     pending['rename_binding'] = binding
-                self._pending_contact_profile_write = pending
+                writes.profiles[key] = pending
                 return observation
             observation = self._history_cache_write(binding, reserve)
             started = False
@@ -609,8 +583,8 @@ class ContactProfileServiceMixin:
                     current = getattr(self, '_contact_profile_observations', {}).get((binding[0], context.contact_id))
                     if (current is not observation or observation.session is not binding[2]
                             or observation.canonical != self._server_contacts.get(context.contact_id)
-                            or self._pending_contact_profile_write is not pending
-                            or getattr(self, '_pending_contact_write', None) is not None):
+                            or writes.profiles.get(key) is not pending
+                            or key in writes.blocks):
                         raise ValueError('Сведения контакта изменились. Обновите карточку')
                 self._history_cache_write(binding, dispatch_guard)
                 started = True
@@ -628,8 +602,8 @@ class ContactProfileServiceMixin:
                         raise ValueError('MAX вернул другой контакт')
                     if action == 'UPDATE':
                         def retain_ack():
-                            if (self._pending_contact_profile_write is not pending
-                                    or getattr(self, '_pending_contact_write', None) is not None):
+                            if (writes.profiles.get(key) is not pending
+                                    or key in writes.blocks):
                                 raise ValueError('Подтверждение контакта изменилось')
                             pending['rename_ack'] = copy.deepcopy(acknowledged)
                         self._history_cache_write(binding, retain_ack)
@@ -639,15 +613,15 @@ class ContactProfileServiceMixin:
                     pending['inflight'] = False
                     raise
                 with self._metadata_lock:
-                    if self._pending_contact_profile_write is pending:
-                        self._pending_contact_profile_write = None
+                    if writes.profiles.get(key) is pending:
+                        del writes.profiles[key]
                 raise
             except Exception:
                 pending['inflight'] = False
                 if not started:
                     with self._metadata_lock:
-                        if self._pending_contact_profile_write is pending:
-                            self._pending_contact_profile_write = None
+                        if writes.profiles.get(key) is pending:
+                            del writes.profiles[key]
                     raise
                 raise MaxWriteOutcomeUnknown(UNKNOWN) from None
             pending['inflight'] = False

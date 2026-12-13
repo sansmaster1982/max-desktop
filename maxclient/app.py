@@ -204,9 +204,20 @@ def _selftest() -> int:
         app = MaxApp()
         win = LoginWindow(app.service, app.settings)
         win.show()
+        # The QR tab imports its transport lazily. A login-window-only smoke
+        # used to pass even when the packaged client could not open that tab.
+        import websocket
+        from .ui.qr_login_panel import qr_pixmap
+        if not callable(getattr(websocket, 'create_connection', None)):
+            raise RuntimeError('websocket-client is missing')
+        if qr_pixmap('MAXIM offline self-test').isNull():
+            raise RuntimeError('QR renderer unavailable')
+        lines.append('websocket-client + offline QR=ok')
         from .ui.media import MULTIMEDIA_AVAILABLE
 
         lines.append(f"multimedia={MULTIMEDIA_AVAILABLE}")
+        if not MULTIMEDIA_AVAILABLE:
+            raise RuntimeError('QtMultimedia unavailable')
         if MULTIMEDIA_AVAILABLE:
             from PySide6.QtMultimedia import QMediaPlayer
 

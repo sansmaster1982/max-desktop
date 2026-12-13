@@ -66,7 +66,9 @@ class _SearchRow(QWidget):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(10)
         self.avatar = Avatar(42)
-        self.avatar.set_identity(row['title'], row['key'])
+        # Public channels can use the exact same title as Saved Messages.
+        self.avatar.set_identity(row['title'], row['key'],
+                                 saved=row['section'] == 'CHATS' and row['chat_id'] == 0)
         layout.addWidget(self.avatar)
         text = QVBoxLayout()
         text.setContentsMargins(0, 0, 0, 0)

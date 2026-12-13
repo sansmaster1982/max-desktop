@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
+from ...core.folder_view import RowBadge
 from ...core.models import Chat
 from .avatar import Avatar
 from .common import fmt_chat_time
@@ -40,7 +41,7 @@ class _ElidedLabel(QLabel):
 class ChatListItem(QWidget):
     """A real chat row: title, photo, preview and only server-backed badges."""
 
-    def __init__(self, chat: Chat, parent: QWidget | None = None) -> None:
+    def __init__(self, chat: Chat, parent: QWidget | None = None, *, badge: RowBadge | None = None) -> None:
         super().__init__(parent)
         self.chat_id = chat.id
         self.setObjectName('ChatRow')
@@ -99,29 +100,40 @@ class ChatListItem(QWidget):
         right.addLayout(bottom)
         right.addStretch(1)
         root.addLayout(right)
-        self.update_from(chat)
+        self.update_from(chat, badge=badge)
 
     def sizeHint(self) -> QSize:  # noqa: N802
         return QSize(355, 80)
 
-    def update_from(self, chat: Chat) -> None:
+    def refresh_time(self) -> None:
+        self.time.setText(fmt_chat_time(self._last_time_ms))
+
+    def update_from(self, chat: Chat, *, badge: RowBadge | None = None) -> None:
         self.chat_id = chat.id
-        self.avatar.set_identity(chat.display, chat.id)
-        self.avatar.set_photo(getattr(chat, 'avatar_url', None))
+        self.avatar.set_chat(chat)
         self.avatar.set_online(getattr(chat, 'is_online', None))
         self.title.setText(chat.display)
         self.preview.setText(chat.last_preview or '')
-        self.time.setText(fmt_chat_time(chat.last_time_ms))
+        self._last_time_ms = chat.last_time_ms
+        self.refresh_time()
         self.verified.setVisible(getattr(chat, 'is_verified', False) is True)
-        self.muted.setVisible(getattr(chat, 'is_muted', False) is True)
+        muted = badge.muted if badge is not None and badge.muted is not None else chat.is_muted is True
+        self.muted.setVisible(muted)
         self.pin.setVisible(getattr(chat, 'is_pinned', False) is True)
-        count = max(0, int(chat.unread or 0))
-        self.badge.setVisible(count > 0)
+        count = badge.count if badge is not None else max(0, int(chat.unread or 0))
+        # A manual mark at zero messages is a dot, never a fabricated "1".
+        dot = not count and badge is not None and badge.marked
+        self.badge.setVisible(count > 0 or dot)
+        self.badge.setProperty('muted', muted)
+        self.badge.setStyleSheet('border-radius:6px;' if dot else '')
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
         if count:
             value = str(count) if count < 1000 else '999+'
             self.badge.setText(value)
-            self.badge.setFixedWidth(max(20, self.badge.fontMetrics().horizontalAdvance(value) + 10))
-        self.badge.setProperty('muted', getattr(chat, 'is_muted', False) is True)
-        self.badge.style().unpolish(self.badge)
-        self.badge.style().polish(self.badge)
-        self.setAccessibleName(f'{chat.display}, непрочитанных: {count}')
+            self.badge.setFixedSize(max(20, self.badge.fontMetrics().horizontalAdvance(value) + 10), 20)
+        else:
+            self.badge.clear()
+            self.badge.setFixedSize(12, 12)
+        status = 'отмечен непрочитанным' if dot else f'непрочитанных: {count}'
+        self.setAccessibleName(f'{chat.display}, {status}')

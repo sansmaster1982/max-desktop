@@ -10,6 +10,20 @@ CONTACT_DIALOG_TRANSLATIONS = {
     'Номер телефона с кодом страны': ('Phone number with country code', 'Número de teléfono con código de país', 'Número de telefone com código do país', 'Numéro de téléphone avec indicatif du pays', 'Mamlakat kodi bilan telefon raqami', 'Нумар тэлефона з кодам краіны'),
     'Номер телефона в международном формате': ('Phone number in international format', 'Número de teléfono en formato internacional', 'Número de telefone no formato internacional', 'Numéro de téléphone au format international', 'Xalqaro formatdagi telefon raqami', 'Нумар тэлефона ў міжнародным фармаце'),
     'Проверить сохранение': ('Check whether saved', 'Comprobar si se guardó', 'Verificar se foi salvo', 'Vérifier l’enregistrement', 'Saqlanganini tekshirish', 'Праверыць захаванне'),
+    'Новые данные не отправлены. Проверка относится к предыдущему сохранению для этого номера.': (
+        'The new details were not sent. This check is for the previous save attempt for this number.',
+        'Los nuevos datos no se han enviado. Se comprobará el intento anterior de guardar este número.',
+        'Os novos dados não foram enviados. A verificação se refere à tentativa anterior de salvar este número.',
+        'Les nouvelles données n’ont pas été envoyées. La vérification concerne la tentative précédente d’enregistrement de ce numéro.',
+        'Yangi ma’lumotlar yuborilmadi. Bu raqamni saqlash bo‘yicha oldingi urinish tekshiriladi.',
+        'Новыя даныя не адпраўлены. Праверка датычыцца папярэдняй спробы захаваць гэты нумар.'),
+    'Предыдущее сохранение подтверждено. Новые данные не отправлены.': (
+        'The previous save was confirmed. The new details were not sent.',
+        'Se ha confirmado el guardado anterior. Los nuevos datos no se han enviado.',
+        'O salvamento anterior foi confirmado. Os novos dados não foram enviados.',
+        'L’enregistrement précédent est confirmé. Les nouvelles données n’ont pas été envoyées.',
+        'Oldingi saqlash tasdiqlandi. Yangi ma’lumotlar yuborilmadi.',
+        'Папярэдняе захаванне пацверджана. Новыя даныя не адпраўлены.'),
     'Сохранение пока не подтверждено. Проверьте результат перед повторной попыткой.': (
         'Saving has not been confirmed yet. Check the result before trying again.',
         'El guardado aún no se ha confirmado. Comprueba el resultado antes de volver a intentarlo.',
@@ -23,6 +37,8 @@ CONTACT_DIALOG_TRANSLATIONS = {
     'Не удалось запустить операцию. Проверьте сохранение.': ('Could not start the operation. Check whether the contact was saved.', 'No se pudo iniciar la operación. Comprueba si se guardó el contacto.', 'Não foi possível iniciar a operação. Verifique se o contato foi salvo.', 'Impossible de lancer l’opération. Vérifiez si le contact a été enregistré.', 'Amalni boshlab bo‘lmadi. Kontakt saqlanganini tekshiring.', 'Не ўдалося запусціць аперацыю. Праверце, ці захаваны кантакт.'),
     'MAX не подтвердил сохранение контакта.': ('MAX has not confirmed that the contact was saved.', 'MAX no ha confirmado que el contacto se haya guardado.', 'O MAX não confirmou que o contato foi salvo.', 'MAX n’a pas confirmé l’enregistrement du contact.', 'MAX kontakt saqlanganini tasdiqlamadi.', 'MAX не пацвердзіў захаванне кантакта.'),
     'Контакт уже есть в MAX.': ('The contact already exists in MAX.', 'El contacto ya existe en MAX.', 'O contato já existe no MAX.', 'Le contact existe déjà dans MAX.', 'Kontakt MAX’da allaqachon mavjud.', 'Кантакт ужо ёсць у MAX.'),
+    'Сохранено прежнее имя.': ('The existing name was kept.', 'Se conservó el nombre anterior.', 'O nome anterior foi mantido.', 'Le nom existant a été conservé.', 'Avvalgi ism saqlandi.', 'Захавана ранейшае імя.'),
+    'Новые данные не отправлены.': ('The new details were not sent.', 'Los nuevos datos no se han enviado.', 'Os novos dados não foram enviados.', 'Les nouvelles données n’ont pas été envoyées.', 'Yangi ma’lumotlar yuborilmadi.', 'Новыя даныя не адпраўлены.'),
     'Сохранено прежнее имя; изменить его можно в карточке контакта.': (
         'The existing name was kept; you can change it in the contact profile.',
         'Se conservó el nombre anterior; puedes cambiarlo en la ficha del contacto.',

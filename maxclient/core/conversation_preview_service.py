@@ -131,8 +131,7 @@ class ConversationPreviewServiceMixin:
         with self._metadata_lock, self.store.account_scope(context.owner_id):
             cached = self._require_conversation(context)
             _metadata(context, cached, raw)
-            messages = tuple(message for message in messages
-                             if not self.store.history_was_cleared(context.chat_id, message.time_ms))[-count:]
+            messages = tuple(self.store.visible_history_rows(context.owner_id, context.chat_id, messages)[-count:])
             result = ConversationPreviewResult(context, _title(context, cached, raw), messages, anchor)
             self._require_conversation(context)
             return result

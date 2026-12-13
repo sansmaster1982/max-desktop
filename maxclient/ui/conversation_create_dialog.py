@@ -2,18 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-    QPlainTextEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
 from ..core.conversation_create import ConversationCreateResult
 from ..core.i18n import normalize_language, tr
 from ..core.models import Chat, Contact
+from ..core.search_service import contact_matches
 from ..core.service import _contact_display_name
 from ..protocol.client import MaxError, MaxWriteOutcomeUnknown
 from ..protocol.conversation_create_contracts import conversation_create_values, conversation_creation_limits
@@ -102,6 +103,18 @@ def _create(service, values, context, verify=False):
         return _Failure('MAX не подтвердил операцию. Проверьте данные и подключение.', verify)
     except Exception:
         return _Failure('Не удалось подтвердить результат. Повторное создание заблокировано.', True)
+
+
+class _MemberDelegate(QStyledItemDelegate):
+    """Treat a click on the displayed contact like a click on its checkbox."""
+    def editorEvent(self, event, model, option, index):
+        if (event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton
+                and option.rect.contains(event.position().toPoint()) and index.flags() & Qt.ItemFlag.ItemIsEnabled):
+            role = Qt.ItemDataRole.CheckStateRole
+            checked = index.data(role) == Qt.CheckState.Checked.value
+            state = Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked
+            return model.setData(index, state.value, role)
+        return super().editorEvent(event, model, option, index)
 
 
 class ConversationCreateDialog(QDialog):
@@ -247,6 +260,7 @@ class ConversationCreateDialog(QDialog):
         self.member_search.textChanged.connect(self._filter_members)
         layout.addWidget(self.member_search)
         self.member_list = QListWidget()
+        self.member_list.setItemDelegate(_MemberDelegate(self.member_list))
         self.member_list.setObjectName('ConversationMemberList')
         self.member_list.setAccessibleName(self._tr('Выберите участников'))
         self.member_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -334,6 +348,8 @@ class ConversationCreateDialog(QDialog):
             text = f'{name}\n{phone}' if phone and phone != name else name
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, member_id)
+            item.setData(Qt.ItemDataRole.UserRole + 1, phone)
+            item.setData(Qt.ItemDataRole.UserRole + 2, contact.profile_name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             self.member_list.addItem(item)
@@ -366,7 +382,9 @@ class ConversationCreateDialog(QDialog):
         query = text.strip().casefold()
         for index in range(self.member_list.count()):
             item = self.member_list.item(index)
-            item.setHidden(bool(query) and query not in item.text().casefold())
+            item.setHidden(bool(query) and not contact_matches(
+                query, item.text(), item.data(Qt.ItemDataRole.UserRole + 1),
+                profile_name=item.data(Qt.ItemDataRole.UserRole + 2)))
 
     def _show_page(self, index):
         self.pages.setCurrentIndex(index)
@@ -432,13 +450,13 @@ class ConversationCreateDialog(QDialog):
 
     def _pending(self):
         try:
-            pending = self.service.pending_conversation_creation(context=self._context)
             lease = _UI_WRITES.get(self.service)
-            if lease is not None and lease['context'] is self._context:
-                # Never inspect while a create worker is still running.
-                if lease['running']:
-                    return {'has_chat_id': False}
-                return pending if pending is not None else {'has_chat_id': False}
+            active = lease is not None and lease['context'] is self._context
+            if active and lease['running']:
+                return {'has_chat_id': False}  # Do not read a journal midway through creation.
+            pending = self.service.pending_conversation_creation(context=self._context)
+            if active and pending is None:
+                return {'has_chat_id': False}
             return pending
         except Exception:
             # A failed pending check cannot safely authorize a new create.
@@ -447,10 +465,27 @@ class ConversationCreateDialog(QDialog):
     def _restore_pending(self):
         pending = self._pending()
         if pending is not None:
+            lease = _UI_WRITES.get(self.service)
+            if lease is not None and lease['context'] is self._context and lease['running']:
+                lease['waiting_dialog'] = ref(self)
             self._uncertain = True
             self._enable_fields(False)
             self._recovery(pending)
             self._message('Предыдущая операция создания ещё не подтверждена. Новое создание заблокировано.')
+        return pending is not None
+
+    def _previous_finished(self, result, context):
+        """Refresh a reopened form without navigating or resending on its behalf."""
+        if (not self._current() or self._context is not context or self._request is not None
+                or self._restore_pending()):
+            return
+        self._reset_form()
+        self._message_source = None
+        self.result_label.hide()
+        if isinstance(result, _Failure):
+            self._message(result.message)
+        elif self._valid_result(result) and not result.description_confirmed:
+            self._message('Канал создан, но описание не сохранено.')
 
     def _submit(self):
         if not self._current():
@@ -459,9 +494,7 @@ class ConversationCreateDialog(QDialog):
         if (self._request is not None or self._uncertain or self._confirmed_chat is not None
                 or self.pages.currentIndex() != 1):
             return
-        pending = self._pending()
-        if pending is not None:
-            self._restore_pending()
+        if self._restore_pending():
             return
         try:
             values = self._values()
@@ -481,10 +514,10 @@ class ConversationCreateDialog(QDialog):
     def _start(self, values, verify):
         request = self._request = object()
         context = self._context
-        lease = _UI_WRITES.get(self.service)
-        if not verify:
-            lease = {'context': context, 'running': True}
-            _UI_WRITES[self.service] = lease
+        # A verification can also outlive its window. A reopened form must
+        # wait for that read to finish and then recheck the durable journal.
+        lease = {'context': context, 'running': True}
+        _UI_WRITES[self.service] = lease
         self._enable_fields(False)
         self.release_button.hide()
         for button in (self.create_button, self.next_button, self.back_button,
@@ -494,11 +527,15 @@ class ConversationCreateDialog(QDialog):
         self._message('Проверка результата…' if verify else 'Создание…')
 
         def done(result):
-            if lease is not None and _UI_WRITES.get(self.service) is lease:
+            if _UI_WRITES.get(self.service) is lease:
                 lease['running'] = False
-                if (self._valid_result(result) or
+                if (verify or self._valid_result(result) or
                         isinstance(result, _Failure) and not result.uncertain):
                     del _UI_WRITES[self.service]
+                waiting = lease.pop('waiting_dialog', None)
+                replacement = waiting() if waiting is not None else None
+                if replacement is not None:
+                    replacement._previous_finished(result, context)
             if not isValid(self) or self._closed or self._request is not request:
                 return
             if not self._current() or self._context is not context:
@@ -588,9 +625,12 @@ class ConversationCreateDialog(QDialog):
         lease = _UI_WRITES.get(self.service)
         if lease is not None and lease['context'] is self._context and not lease['running']:
             del _UI_WRITES[self.service]
-        if self._pending() is not None:
-            self._restore_pending()
+        if self._restore_pending():
             return
+        self._reset_form()
+        self._message('Блокировка снята. Повторный запрос не отправлялся; можно создать новый чат.')
+
+    def _reset_form(self):
         self._uncertain = False
         self.release_button.hide()
         self.verify_button.hide()
@@ -598,7 +638,6 @@ class ConversationCreateDialog(QDialog):
         self.cancel_button.setText(self._tr(self._cancel_source))
         self._enable_fields(True)
         self._show_page(0 if self.kind == 'group' else 1)
-        self._message('Блокировка снята. Повторный запрос не отправлялся; можно создать новый чат.')
 
     def _open_confirmed(self):
         if not self._current():

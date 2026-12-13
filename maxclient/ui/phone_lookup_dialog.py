@@ -4,29 +4,24 @@ This is not server contact creation. No request runs on open, typing, or cancel.
 """
 from __future__ import annotations
 
-import re
-
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 from shiboken6 import isValid
 
 from ..core.models import Contact
 from ..core.i18n import normalize_language, tr
-from ..core.service import MaxService, _contact_display_name, normalize_phone
+from ..core.service import MaxService, _contact_display_name
+from ..protocol.contact_create_contracts import contact_phone
 from ..protocol.folder_contracts import int64
 from .async_runner import run_async
 
 
 def lookup_phone_input(text: str) -> str | None:
     """Local syntax guard, not an assertion that MAX supports or owns a number."""
-    if not isinstance(text, str) or len(text) > 64:
+    try:
+        return contact_phone(text)
+    except ValueError:
         return None
-    value = text.strip()
-    if not re.fullmatch(r'\+?[0-9 ()\-.]+', value, flags=re.ASCII):
-        return None
-    normalized = normalize_phone(value)
-    digits = normalized[1:]
-    return normalized if 7 <= len(digits) <= 15 and digits[0] != '0' else None
 
 
 class PhoneLookupDialog(QDialog):

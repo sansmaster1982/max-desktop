@@ -17,6 +17,7 @@ from ..protocol.conversation_lifecycle_contracts import (chat_sync_time, lifecyc
                                                          same_chat_state)
 from ..protocol.search_contracts import _integer, _number, _contact
 from .conversation_action_capabilities import _admin_ids
+from .contact_writes import contact_writes
 from .conversation_info_service import _contact_name
 
 
@@ -46,9 +47,13 @@ class OwnerTransferServiceMixin:
                 if any(owner == context.owner_id and chat == context.chat_id
                        for owner, chat, _family in adapter._pending):
                     return True
-        for name in ('_pending_folder_write', '_pending_contact_write', '_pending_contact_profile_write'):
-            row = getattr(self, name, None)
-            if row and row.get('owner') == context.owner_id:
+        folder = getattr(self, '_pending_folder_write', None)
+        if folder and folder.get('owner') == context.owner_id:
+            return True
+        # Preserve the existing account-wide guard for ownership transfers.
+        with self._metadata_lock:
+            writes = contact_writes(self)
+            if any(owner == context.owner_id for owner, _ in (*writes.profiles, *writes.blocks)):
                 return True
         report = self.store.conversation_report_journal(context.owner_id, 2, context.chat_id)
         return bool(report and report.get('status') != 'confirmed')

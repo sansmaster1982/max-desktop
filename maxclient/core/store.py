@@ -11,12 +11,15 @@ import copy
 import sqlite3
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
+from .media_fetch import image_url
 from .models import Attach, Chat, Contact, Message, Profile, parse_reaction_info, parse_message_link, _sanitize_time, server_attaches, _finite_file_number, file_message_schedule
-from .models import ForwardedMessage, parse_forwarded_message, forwarded_to_data, forwarded_from_data
+from .models import (ForwardedMessage, VISUAL_MEDIA_TYPES, parse_forwarded_message, forwarded_to_data,
+                     forwarded_from_data, message_chat_matches)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cache_metadata (
@@ -66,7 +69,8 @@ CREATE TABLE IF NOT EXISTS chats (
     is_pinned     INTEGER DEFAULT 0,
     is_muted      INTEGER DEFAULT 0,
     is_verified   INTEGER DEFAULT 0,
-    pin_order     INTEGER
+    pin_order     INTEGER,
+    peer_read_mark INTEGER
 );
 CREATE TABLE IF NOT EXISTS contacts (
     id     INTEGER PRIMARY KEY,
@@ -79,6 +83,11 @@ CREATE TABLE IF NOT EXISTS local_contact_visibility (
     owner_id INTEGER NOT NULL, contact_id INTEGER NOT NULL,
     PRIMARY KEY(owner_id,contact_id)
 );
+CREATE TABLE IF NOT EXISTS local_voice_playback (
+    owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL, attachment_index INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,chat_id,message_id,attachment_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS messages (
     row        INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id    INTEGER NOT NULL,
@@ -91,6 +100,7 @@ CREATE TABLE IF NOT EXISTS messages (
     local_id   TEXT,
     attaches   TEXT,
     reaction_info TEXT,
+    time_confirmed INTEGER NOT NULL DEFAULT 1,
     link_json TEXT,
     update_time_ms INTEGER,
     forwarded_json TEXT
@@ -102,6 +112,69 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_server ON messages(chat_id, server_id)
 
 
 _OWNER_UNKNOWN = object()
+
+
+def _same_signed_photo(previous, current):
+    """Only rotate existing signature/expiry values. Keep object parameters byte-for-byte."""
+    if image_url(previous) is None or image_url(current) is None:
+        return False
+    if any('#' in url or '\\' in url for url in (previous, current)):
+        return False
+    old_path, _, old_query = previous.partition('?')
+    new_path, _, new_query = current.partition('?')
+    if old_path != new_path or not urlsplit(previous).path.strip('/'):
+        return False
+    old_parts, new_parts = old_query.split('&'), new_query.split('&')
+    if len(old_parts) != len(new_parts):
+        return False
+    for before, after in zip(old_parts, new_parts):
+        if before == after:
+            continue
+        key, _, value = before.partition('=')
+        new_key, _, new_value = after.partition('=')
+        if (key != new_key or key.lower() not in ('sig', 'signature', 'token', 'expires')
+                or not value or not new_value or ';' in value or ';' in new_value):
+            return False
+        # A late history response can have the same message version but an older expiry.
+        if key.lower() == 'expires' and (
+                not all(len(v) <= 20 and v.isascii() and v.isdigit() for v in (value, new_value))
+                or int(new_value) < int(value)):
+            return False
+    return old_query != new_query
+
+
+def _refresh_signed_photos(old, incoming, raw):
+    """History may renew a URL only for the exact confirmed, unchanged outer message."""
+    if (not old.time_confirmed or incoming.sender is None or incoming.update_time_ms is None
+            or old.update_time_ms != incoming.update_time_ms or old.display_source != 'outer'
+            or incoming.display_source != 'outer' or old.link != incoming.link
+            or 'status' in raw and raw['status'] != 'EDITED'
+            or raw.get('deleted', False) is not False or raw.get('removed', False) is not False
+            or 'chatId' in raw and (type(raw['chatId']) is not int or raw['chatId'] != old.chat_id)):
+        return False
+    updates = []
+    for previous, actual, item in zip(old.attaches, incoming.attaches, raw['attaches']):
+        if previous == actual:
+            continue
+        if (previous.type != 'PHOTO' or item.get('_type') != 'PHOTO'
+                or previous.deleted is not False or actual.deleted is not False
+                or previous.local_path is not None):
+            return False
+        # The original and preview can have distinct signatures. Validate every
+        # changed URL before applying any of them, including adjacent photos.
+        if replace(previous, base_url=actual.base_url, url=actual.url) != actual:
+            return False
+        for field, key in (('base_url', 'baseUrl'), ('url', 'url')):
+            current = getattr(previous, field)
+            if current == getattr(actual, field):
+                continue
+            candidate = item.get(key)
+            if not _same_signed_photo(current, candidate):
+                return False
+            updates.append((previous, field, candidate))
+    for previous, field, candidate in updates:
+        setattr(previous, field, candidate)
+    return bool(updates)
 
 
 class Store:
@@ -135,6 +208,7 @@ class Store:
             ver = self._db.execute("PRAGMA user_version").fetchone()[0]
             if ver < self._CACHE_VERSION:
                 self._db.execute("DELETE FROM messages")
+                self._db.execute("DELETE FROM local_voice_playback")
                 self._db.execute("UPDATE chats SET last_preview=NULL")
                 self._db.execute(f"PRAGMA user_version={self._CACHE_VERSION}")
                 self._db.commit()
@@ -155,6 +229,7 @@ class Store:
                 "chat_type": "TEXT", "is_channel": "INTEGER DEFAULT 0",
                 "is_pinned": "INTEGER DEFAULT 0", "is_muted": "INTEGER DEFAULT 0",
                 "is_verified": "INTEGER DEFAULT 0", "pin_order": "INTEGER",
+                "peer_read_mark": "INTEGER",
             }.items():
                 if name not in cols:
                     self._db.execute(f"ALTER TABLE chats ADD COLUMN {name} {definition}")
@@ -170,6 +245,15 @@ class Store:
                 self._db.execute("ALTER TABLE messages ADD COLUMN link_json TEXT")
             if 'update_time_ms' not in message_cols:
                 self._db.execute('ALTER TABLE messages ADD COLUMN update_time_ms INTEGER')
+            if 'outbox_cid' not in message_cols:
+                self._db.execute('ALTER TABLE messages ADD COLUMN outbox_cid INTEGER')
+            self._db.execute('CREATE INDEX IF NOT EXISTS idx_msg_outbox ON messages(chat_id, outbox_cid) '
+                             'WHERE outbox_cid IS NOT NULL')
+            if 'time_confirmed' not in message_cols:
+                self._db.execute('ALTER TABLE messages ADD COLUMN time_confirmed INTEGER NOT NULL DEFAULT 1')
+                # For legacy local sends we cannot distinguish a full ACK from
+                # an ID-only ACK until a matching history row supplies its time.
+                self._db.execute('UPDATE messages SET time_confirmed=0 WHERE outgoing=1 AND local_id IS NOT NULL')
             if 'forwarded_json' not in message_cols:
                 self._db.execute('ALTER TABLE messages ADD COLUMN forwarded_json TEXT')
             self._db.commit()
@@ -185,6 +269,7 @@ class Store:
             self._owner_cache = _OWNER_UNKNOWN
             try:
                 self._db.execute("DELETE FROM messages")
+                self._db.execute("DELETE FROM local_voice_playback")
                 self._db.execute("DELETE FROM contacts")
                 self._db.execute("DELETE FROM chats")
                 self._db.execute("DELETE FROM cache_metadata")
@@ -218,6 +303,7 @@ class Store:
                         return False
                     self._owner_cache = _OWNER_UNKNOWN
                     self._db.execute("DELETE FROM messages")
+                    self._db.execute("DELETE FROM local_voice_playback")
                     self._db.execute("DELETE FROM contacts")
                     self._db.execute("DELETE FROM chats")
                     self._db.execute("DELETE FROM cache_metadata")
@@ -340,7 +426,7 @@ class Store:
             "peer_user_id": chat.peer_user_id, "chat_type": chat.chat_type,
             "is_channel": int(chat.is_channel), "is_pinned": int(chat.is_pinned),
             "is_muted": int(chat.is_muted), "is_verified": int(chat.is_verified),
-            "pin_order": chat.pin_order,
+            "pin_order": chat.pin_order, "peer_read_mark": chat.peer_read_mark,
         }
         supplied = chat.server_fields
         if supplied is None:
@@ -358,7 +444,16 @@ class Store:
         updates = ["title=CASE WHEN chats.title_locked=1 THEN chats.title "
                    "ELSE COALESCE(excluded.title, chats.title) END"]
         updates.extend(f"{key}=excluded.{key}" for key in values
-                       if key not in {"id", "title"} and key in supplied)
+                       if key not in {"id", "title", "peer_read_mark"} and key in supplied)
+        if "chat_type" in supplied and chat.chat_type != "DIALOG":
+            updates.append("peer_read_mark=NULL")
+        elif "peer_user_id" in supplied:
+            # Do not carry another peer's mark across a remap. Delayed LOGIN
+            # and CHAT_INFO snapshots cannot roll back a confirmed read.
+            updates.append("""peer_read_mark=CASE
+                WHEN chats.peer_user_id IS NOT excluded.peer_user_id THEN excluded.peer_read_mark
+                WHEN chats.peer_read_mark IS NULL OR excluded.peer_read_mark > chats.peer_read_mark
+                THEN excluded.peer_read_mark ELSE chats.peer_read_mark END""")
         columns = ",".join(values)
         placeholders = ",".join("?" for _ in values)
         with self._lock:
@@ -463,11 +558,21 @@ class Store:
         with self._lock:
             self._db.execute(
                 "INSERT INTO chats(id, peer_user_id) VALUES(?,?) "
-                "ON CONFLICT(id) DO UPDATE SET peer_user_id=excluded.peer_user_id",
+                "ON CONFLICT(id) DO UPDATE SET peer_user_id=excluded.peer_user_id, "
+                "peer_read_mark=CASE WHEN chats.peer_user_id=excluded.peer_user_id THEN chats.peer_read_mark END",
                 (chat_id, peer_user_id),
             )
             self._db.commit()
 
+
+    def advance_peer_read_mark(self, chat_id, peer_id, mark) -> bool:
+        """Called inside the checked owner scope. Never mutate our own unread count."""
+        with self._lock, self._db:
+            changed = self._db.execute(
+                """UPDATE chats SET peer_read_mark=? WHERE id=? AND peer_user_id=?
+                   AND chat_type='DIALOG' AND is_group=0 AND is_channel=0
+                   AND (peer_read_mark IS NULL OR peer_read_mark<?)""", (mark, chat_id, peer_id, mark))
+            return changed.rowcount == 1
 
     @staticmethod
     def _row_to_chat(r: sqlite3.Row) -> Chat:
@@ -481,6 +586,7 @@ class Store:
             chat_type=r["chat_type"], is_channel=bool(r["is_channel"]),
             is_pinned=bool(r["is_pinned"]), is_muted=bool(r["is_muted"]),
             is_verified=bool(r["is_verified"]), pin_order=r["pin_order"],
+            peer_read_mark=r["peer_read_mark"],
         )
 
     # ───────────────────────── contacts ─────────────────────────
@@ -562,6 +668,41 @@ class Store:
 
     # ───────────────────────── messages ─────────────────────────
 
+    @staticmethod
+    def _voice_identity(owner, chat_id, message_id, index):
+        if (any(type(value) is not int or not -(2**63) <= value < 2**63
+                for value in (owner, chat_id, message_id))
+                or type(index) is not int or not 0 <= index < 2**63):
+            raise ValueError('A confirmed account, chat, message and attachment index are required')
+        return owner, chat_id, message_id, index
+
+    def voice_played(self, owner: int, chat_id: int, message_id: int, index: int) -> bool:
+        """Local playback is independent of the server's chat read marker."""
+        key = self._voice_identity(owner, chat_id, message_id, index)
+        with self.account_scope(owner):
+            return self._db.execute(
+                'SELECT 1 FROM local_voice_playback WHERE owner_id=? AND chat_id=? '
+                'AND message_id=? AND attachment_index=?', key).fetchone() is not None
+
+    def mark_voice_played(self, owner: int, chat_id: int, message_id: int, index: int) -> None:
+        """Remember only the identity of the played attachment, never its media."""
+        key = self._voice_identity(owner, chat_id, message_id, index)
+        with self.account_scope(owner), self._db:
+            current = self.message(chat_id, message_id)
+            if current is None:
+                if self.message_was_deleted(chat_id, message_id) or self.history_boundary(chat_id):
+                    return
+            elif (current.outgoing or current.status != 'sent' or current.display_source != 'outer'
+                  or index >= len(current.attaches) or current.attaches[index].type != 'AUDIO'
+                  or current.attaches[index].deleted):
+                return
+            self._db.execute('INSERT OR IGNORE INTO local_voice_playback VALUES(?,?,?,?)', key)
+
+    def _forget_voice_playback(self, chat_id, message_ids):
+        self._db.executemany(
+            'DELETE FROM local_voice_playback WHERE owner_id=? AND chat_id=? AND message_id=?',
+            ((self.cache_owner, chat_id, identity) for identity in message_ids))
+
     def insert_message(self, m: Message) -> bool:
         with self._lock:
             inserted = self._insert_one(m)
@@ -599,15 +740,16 @@ class Store:
         ) if m.attaches else None
         self._db.execute(
             """INSERT INTO messages(chat_id, server_id, sender, text, time_ms,
-                                    outgoing, status, local_id, attaches, reaction_info, link_json, update_time_ms, forwarded_json)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                    outgoing, status, local_id, attaches, reaction_info, link_json, update_time_ms, forwarded_json,
+                                    time_confirmed)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 m.chat_id, m.id, m.sender, m.text, m.time_ms,
                 int(m.outgoing), m.status, m.local_id, attaches_json,
                 json.dumps(parse_reaction_info(m.reaction_info), ensure_ascii=False),
-                json.dumps(parse_message_link(m.link), ensure_ascii=False),
+                json.dumps(parse_message_link(m.link, chat_id=m.chat_id, message_id=m.id), ensure_ascii=False),
                 m.update_time_ms,
-                json.dumps(forwarded_to_data(m.forwarded), ensure_ascii=False),
+                json.dumps(forwarded_to_data(m.forwarded), ensure_ascii=False), int(m.time_confirmed),
             ),
         )
         return True
@@ -626,6 +768,65 @@ class Store:
                     "UPDATE messages SET status=? WHERE local_id=?", (status, local_id)
                 )
             self._db.commit()
+
+    def track_text_send(self, chat_id: int, local_id: str, owner: int, cid: int) -> None:
+        """Persist the transport id before sending, including across a restart."""
+        if type(cid) is not int or not 0 < cid < 2**63:
+            raise ValueError('Invalid client message id')
+        with self.account_scope(owner), self._db:
+            result = self._db.execute(
+                "UPDATE messages SET outbox_cid=? WHERE chat_id=? AND local_id=? AND sender=? "
+                "AND outgoing=1 AND server_id IS NULL AND status='pending' AND outbox_cid IS NULL",
+                (cid, chat_id, local_id, owner))
+            if result.rowcount != 1:
+                raise ValueError('Outgoing message is no longer pending')
+
+    def reconcile_text_echo(self, chat_id: int, raw: dict, owner: int) -> Optional[Message]:
+        """Only a matching server copy may settle a text send with a missing ACK."""
+        cid = raw.get('cid')
+        if (type(cid) is not int or not 0 < cid < 2**63 or type(owner) is not int
+                or not message_chat_matches(raw, chat_id)
+                or type(raw.get('sender')) is not int or raw['sender'] != owner
+                or type(raw.get('id')) is not int or not -(2**63) <= raw['id'] < 2**63
+                or not _finite_file_number(raw.get('time')) or not 0 < raw['time'] < 2**63
+                or raw.get('type') != 'USER' or raw.get('status') not in (None, 'EDITED')
+                or raw.get('deleted') or raw.get('removed') or 'delayedAttributes' in raw
+                or not isinstance(raw.get('text'), str) or not raw['text']
+                or raw.get('attaches', []) != [] or raw.get('attachments', []) != [] or 'postId' in raw):
+            return None
+        link = parse_message_link(raw.get('link'), chat_id=chat_id, message_id=raw['id'])
+        if raw.get('link') is not None and (not link or link['type'] != 'REPLY'):
+            return None
+        with self._lock:
+            if self.cache_owner != owner:
+                return None
+            rows = self._db.execute(
+                "SELECT * FROM messages WHERE chat_id=? AND outbox_cid=? LIMIT 2",
+                (chat_id, cid)).fetchall()
+            if len(rows) != 1:
+                return None
+            row = rows[0]
+            if (row['server_id'] is not None or row['status'] not in ('pending', 'unknown')
+                    or row['sender'] != owner or not row['outgoing'] or not row['local_id']
+                    or row['text'] != raw['text'] or self._row_to_msg(row).link != link):
+                return None
+            # A partial push without cid may have been cached before a fuller
+            # history item. It must not already belong to another local send.
+            prior = self.message(chat_id, raw['id'])
+            if prior is not None and (prior.local_id or not prior.outgoing or prior.sender != owner
+                                      or prior.text != row['text'] or prior.forwarded is not None
+                                      or prior.link is not None and prior.link != link
+                                      or prior.attaches or prior.status != 'sent'):
+                return None
+            return self.apply_message_ack(chat_id, raw, local_id=row['local_id'],
+                                          my_id=owner, outgoing=True, replay=True)
+
+    def confirmed_local_send(self, chat_id: int, local_id: str) -> Optional[Message]:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM messages WHERE chat_id=? AND local_id=? AND server_id IS NOT NULL "
+                "AND outgoing=1 AND status='sent'", (chat_id, local_id)).fetchone()
+            return self._row_to_msg(row) if row is not None else None
 
     def settle_unsent_message(self, chat_id: int, local_id: str, status: str) -> bool:
         """Finish only a still-pending local row; an acknowledged row is never downgraded."""
@@ -659,8 +860,10 @@ class Store:
         unique index or keeping two visible copies.
         """
         identity = raw.get("id") if isinstance(raw, dict) else None
-        if type(identity) is not int:
+        if type(identity) is not int or not -(2**63) <= identity < 2**63:
             raise ValueError("A confirmed server message ID is required")
+        if not message_chat_matches(raw, chat_id):
+            raise ValueError("The message belongs to a different chat")
         supplied_time = _sanitize_time(raw["time"]) if "time" in raw else None
         supplied_version = _sanitize_time(raw['updateTime']) if 'updateTime' in raw else None
         with self._lock, self._db:
@@ -690,7 +893,15 @@ class Store:
                                         (chat_id, identity)).fetchone()
             pending = (self._db.execute("SELECT * FROM messages WHERE local_id=?", (local_id,)).fetchone()
                        if local_id is not None else None)
+            if pending is not None and (pending['chat_id'] != chat_id
+                                        or pending['server_id'] is not None and pending['server_id'] != identity):
+                raise ValueError('Conflicting server identity for a confirmed send')
+            pending_reply = None
             if existing is not None and pending is not None and existing["row"] != pending["row"]:
+                if existing['outgoing'] and pending['outgoing'] and existing['sender'] == pending['sender']:
+                    pending_link = self._row_to_msg(pending).link
+                    if pending_link and pending_link['type'] == 'REPLY' and pending_link['messageId'] != identity:
+                        pending_reply = pending_link
                 self._db.execute("DELETE FROM messages WHERE row=?", (pending["row"],))
                 pending = None
             target = existing or pending
@@ -718,12 +929,16 @@ class Store:
                 changes["sender"] = raw["sender"]
             if allow_content and "time" in raw:
                 changes["time_ms"] = supplied_time
+                changes["time_confirmed"] = 1
+            elif target['server_id'] is None:
+                changes["time_confirmed"] = 0
             if allow_content and outgoing is not None:
                 changes["outgoing"] = int(outgoing)
             elif allow_content and type(raw.get('sender')) is int and type(my_id) is int:
                 changes['outgoing'] = int(raw['sender'] == my_id)
             attaches = raw.get("attaches", raw.get("attachments"))
             if raw.get('status') == 'REMOVED':
+                self._forget_voice_playback(chat_id, (identity,))
                 previous_attaches = self._row_to_msg(target).attaches
                 for attach in previous_attaches:
                     if attach.type == 'FILE':
@@ -779,6 +994,13 @@ class Store:
                         if attach.type == 'FILE' and (not _finite_file_number(attach.file_update_time)
                                                       or attach.file_update_time < max(known)):
                             attach.file_update_time = max(known)
+                # An edit can replace just one voice at the same normalized index.
+                for index, old in enumerate(previous_attaches):
+                    if old.type == 'AUDIO' and (index >= len(candidate) or candidate[index].type != 'AUDIO'
+                                                or old.file_id != candidate[index].file_id):
+                        self._db.execute('DELETE FROM local_voice_playback WHERE owner_id=? AND chat_id=? '
+                                         'AND message_id=? AND attachment_index=?',
+                                         (self.cache_owner, chat_id, identity, index))
                 changes['attaches'] = json.dumps([attach.__dict__ for attach in candidate], ensure_ascii=False)
             elif allow_content and 'delayedAttributes' in raw:
                 schedule, schedule_valid, supplied = file_message_schedule(raw)
@@ -797,16 +1019,24 @@ class Store:
                 changes['attaches'] = json.dumps([attach.__dict__ for attach in previous_attaches], ensure_ascii=False)
             if allow_content and isinstance(raw.get("reactionInfo"), dict):
                 changes["reaction_info"] = json.dumps(parse_reaction_info(raw["reactionInfo"]), ensure_ascii=False)
-            link = parse_message_link(raw.get("link"))
-            if allow_content and link is not None:
-                changes["link_json"] = json.dumps(link, ensure_ascii=False)
-            previous_forward = self._row_to_msg(target).forwarded
-            if allow_content and 'link' in raw:
+            previous = self._row_to_msg(target)
+            previous_forward = previous.forwarded
+            forward = previous_forward
+            supplied_link = raw.get('link')
+            link = parse_message_link(supplied_link, chat_id=chat_id, message_id=identity)
+            # A reply's target is immutable. A partial push may precede the ACK,
+            # and a later packet may omit or contradict a proven reference.
+            known_reply = previous.link and previous.link['type'] == 'REPLY'
+            incoming_reply = isinstance(supplied_link, dict) and supplied_link.get('type') == 'REPLY'
+            if not previous.link and previous_forward is None and changes['status'] == 'sent' and (
+                    incoming_reply or pending_reply and supplied_link is None):
+                reply = pending_reply or (link if allow_content else None)
+                if reply is not None:
+                    changes['link_json'] = json.dumps(reply, ensure_ascii=False)
+            elif not known_reply and not incoming_reply and allow_content and 'link' in raw:
                 forward = parse_forwarded_message(raw, previous=previous_forward)
                 # Incoming snapshots never persist as an outgoing reference.
                 changes['link_json'] = json.dumps(link, ensure_ascii=False)
-            else:
-                forward = previous_forward
             if (forward is not None and previous_forward is not None and previous_forward.available
                     and forward.available
                     and (forward.source_chat_id, forward.source_message_id) ==
@@ -866,6 +1096,15 @@ class Store:
             row = self._db.execute("SELECT * FROM messages WHERE row=?", (target["row"],)).fetchone()
         return self._row_to_msg(row)
 
+    def confirm_message_time(self, message: Message) -> None:
+        """Repair a local timestamp only from the matching outgoing history row."""
+        with self._lock, self._db:
+            self._db.execute(
+                """UPDATE messages SET time_ms=?,time_confirmed=1
+                   WHERE chat_id=? AND server_id=? AND sender=? AND outgoing=1
+                   AND status='sent' AND time_confirmed=0""",
+                (message.time_ms, message.chat_id, message.id, message.sender))
+
     def clear_chat_preview(self, chat_id: int) -> None:
         with self._lock:
             self._db.execute("UPDATE chats SET last_time_ms=NULL,last_preview=NULL WHERE id=?", (chat_id,))
@@ -890,6 +1129,30 @@ class Store:
             rows = self._db.execute('SELECT * FROM messages WHERE chat_id=? AND server_id=? LIMIT 2',
                                     (chat_id, message_id)).fetchall()
         return self._row_to_msg(rows[0]) if len(rows) == 1 else None
+
+    def refresh_message_reply_metadata(self, chat_id: int, raw: dict) -> None:
+        """Backfill only the reference of an otherwise matching cached history row."""
+        if (type(chat_id) is not int or not isinstance(raw, dict) or not message_chat_matches(raw, chat_id)
+                or type(raw.get('id')) is not int or not -(2**63) <= raw['id'] < 2**63
+                or raw.get('type') not in ('USER', 'CHANNEL', 'CHANNEL_ADMIN')
+                or 'sender' in raw and (type(raw['sender']) is not int or not -(2**63) <= raw['sender'] < 2**63)
+                or not _finite_file_number(raw.get('time')) or not isinstance(raw.get('text', ''), str)
+                or 'updateTime' in raw and not _finite_file_number(raw['updateTime'])
+                or raw.get('status') not in (None, 'EDITED', 'SPAM', 'DELAYED_FIRE_ERROR')
+                or raw.get('deleted') or raw.get('removed')):
+            return
+        link = parse_message_link(raw.get('link'), chat_id=chat_id, message_id=raw['id'])
+        if not link or link['type'] != 'REPLY':
+            return
+        with self._lock, self._db:
+            self._db.execute(
+                """UPDATE messages SET link_json=? WHERE chat_id=? AND server_id=?
+                   AND status='sent' AND time_confirmed=1 AND time_ms=? AND sender IS ? AND text=?
+                   AND (update_time_ms IS NULL OR update_time_ms<=?)
+                   AND (link_json IS NULL OR link_json='null')
+                   AND (forwarded_json IS NULL OR forwarded_json='null')""",
+                (json.dumps(link), chat_id, raw['id'], raw['time'], raw.get('sender'),
+                 raw.get('text', ''), raw.get('updateTime')))
 
     def refresh_message_forward_metadata(self, chat_id: int, raw: dict) -> None:
         """Enrich legacy forward rows; never roll newer nested content backward."""
@@ -976,11 +1239,7 @@ class Store:
                 self._db.execute('UPDATE messages SET attaches=? WHERE row=?', (encoded, row['row']))
 
     def refresh_message_photo_metadata(self, chat_id: int, raw: dict) -> None:
-        """Propagate an actual PHOTO deletion onto an unchanged legacy row.
-
-        The old PHOTO parser discarded ``deleted``. This repair is monotonic:
-        it can revoke a preview, never restore one or replace a supplied URL.
-        """
+        """Repair legacy photo/video deletions or renew signed photo URLs without reviving media."""
         if (type(chat_id) is not int or not -(2**63) <= chat_id < 2**63
                 or not isinstance(raw, dict) or type(raw.get('id')) is not int
                 or not -(2**63) <= raw['id'] < 2**63
@@ -993,8 +1252,7 @@ class Store:
                 or ('status' in raw and raw['status'] not in ('EDITED', 'SPAM', 'DELAYED_FIRE_ERROR'))
                 or not isinstance(raw.get('attaches'), list)
                 or not all(isinstance(item, dict) for item in raw['attaches'])
-                or not any(item.get('_type') == 'PHOTO' and item.get('deleted') is True
-                           for item in raw['attaches'])):
+                or not any(item.get('_type') in VISUAL_MEDIA_TYPES for item in raw['attaches'])):
             return
         try:
             incoming = Message.from_server(chat_id, raw, None)
@@ -1012,6 +1270,12 @@ class Store:
                     or old.update_time_ms is not None and (incoming.update_time_ms is None
                         or incoming.update_time_ms < old.update_time_ms)):
                 return
+            if not any(item.get('_type') in VISUAL_MEDIA_TYPES and item.get('deleted') is True
+                       for item in raw['attaches']):
+                if _refresh_signed_photos(old, incoming, raw):
+                    encoded = json.dumps([attach.__dict__ for attach in old.attaches], ensure_ascii=False)
+                    self._db.execute('UPDATE messages SET attaches=? WHERE row=?', (encoded, row['row']))
+                return
             fields = ('type', 'token', 'file_id', 'url', 'base_url', 'file_name', 'mime_type',
                       'size', 'width', 'height', 'duration_ms', 'local_path')
             if any(any(getattr(previous, field) != getattr(actual, field) for field in fields)
@@ -1019,7 +1283,8 @@ class Store:
                 return
             changed = False
             for index, (previous, actual) in enumerate(zip(old.attaches, incoming.attaches)):
-                if (previous.type == actual.type == 'PHOTO' and previous.deleted is False
+                if (previous.type == actual.type == raw['attaches'][index].get('_type')
+                        and actual.type in VISUAL_MEDIA_TYPES and previous.deleted is False
                         and raw['attaches'][index].get('deleted') is True):
                     previous.deleted = True
                     changed = True
@@ -1219,12 +1484,46 @@ class Store:
             self._db.commit()
 
     def delete_messages(self, chat_id: int, message_ids: list[int]) -> None:
+        message_ids = tuple(message_ids)
         if not message_ids:
             return
         with self._lock:
+            self._forget_voice_playback(chat_id, message_ids)
             self._db.executemany("DELETE FROM messages WHERE chat_id=? AND server_id=?",
                                  ((chat_id, identity) for identity in message_ids))
             self._db.commit()
+
+    def visible_history_rows(self, owner_id: int, chat_id: int, messages) -> list[Message]:
+        """Filter a queued window against confirmed removals, without loading other rows."""
+        rows = list(messages)
+        if any(type(x) is not int or not -(2**63) <= x < 2**63 for x in (owner_id, chat_id)):
+            raise ValueError('A confirmed owner and chat are required')
+        if any(not isinstance(m, Message) or type(m.chat_id) is not int or m.chat_id != chat_id
+               or (m.id is not None and (type(m.id) is not int or not -(2**63) <= m.id < 2**63))
+               for m in rows):
+            raise ValueError('History window does not belong to this chat')
+        ids = list(dict.fromkeys(m.id for m in rows if m.id is not None))
+        excluded = set()
+        with self.account_scope(owner_id):
+            boundary = self.history_boundary(chat_id)
+            # Keep each query below SQLite's legacy limit of 999 parameters.
+            for start in range(0, len(ids), 400):
+                batch = ids[start:start + 400]
+                marks = ','.join('?' for _ in batch)
+                excluded.update(r[0] for r in self._db.execute(
+                    f"""SELECT message_id FROM confirmed_message_deletions
+                        WHERE owner_id=? AND chat_id=? AND message_id IN ({marks})
+                        UNION ALL SELECT server_id FROM messages
+                        WHERE chat_id=? AND status='removed' AND server_id IN ({marks})""",
+                    (owner_id, chat_id, *batch, chat_id, *batch)))
+        def visible(m):
+            if m.status == 'removed' or m.id in excluded:
+                return False
+            if m.id is None or boundary is None or type(m.time_ms) not in (int, float):
+                return True
+            return m.time_ms > boundary['cutoff']
+
+        return [m for m in rows if visible(m)]
 
     def message_was_deleted(self, chat_id: int, message_id: int) -> bool:
         """Only the current confirmed owner's exact message ID is tombstoned."""
@@ -1257,6 +1556,7 @@ class Store:
                               and current.last_time_ms in affected_times)
             self._db.executemany('INSERT OR IGNORE INTO confirmed_message_deletions VALUES(?,?,?)',
                                  ((owner_id, chat_id, identity) for identity in identities))
+            self._forget_voice_playback(chat_id, identities)
             self._db.executemany('DELETE FROM messages WHERE chat_id=? AND server_id=?',
                                  ((chat_id, identity) for identity in identities))
             if repair_preview:
@@ -1462,6 +1762,9 @@ class Store:
             (owner_id, chat_id, cutoff, int(deleted)))
         self._db.execute('DELETE FROM messages WHERE chat_id=? AND server_id IS NOT NULL AND time_ms<=?',
                          (chat_id, cutoff))
+        self._db.execute('DELETE FROM local_voice_playback WHERE owner_id=? AND chat_id=? '
+                         'AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id=? '
+                         'AND server_id=local_voice_playback.message_id)', (owner_id, chat_id, chat_id))
         self._db.execute('UPDATE chats SET last_preview=NULL,last_time_ms=NULL,unread=0 '
                          'WHERE id=? AND (last_time_ms IS NULL OR last_time_ms<=?)', (chat_id, cutoff))
 
@@ -1478,7 +1781,8 @@ class Store:
         except (ValueError, TypeError):
             reaction_info = {}
         try:
-            link = parse_message_link(json.loads(r["link_json"] or "null"))
+            link = parse_message_link(json.loads(r["link_json"] or "null"),
+                                      chat_id=r["chat_id"], message_id=r["server_id"])
         except (ValueError, TypeError):
             link = None
         forward = None
@@ -1490,7 +1794,7 @@ class Store:
             forward = ForwardedMessage()
         return Message(
             chat_id=r["chat_id"], id=r["server_id"], sender=r["sender"],
-            text=r["text"] or "", time_ms=r["time_ms"] or 0,
+            text=r["text"] or "", time_ms=r["time_ms"] or 0, time_confirmed=bool(r["time_confirmed"]),
             outgoing=bool(r["outgoing"]), status=r["status"] or "sent",
             local_id=r["local_id"], attaches=attaches,
             reaction_info=reaction_info,

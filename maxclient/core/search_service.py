@@ -17,9 +17,33 @@ def _fold(value):
     return _text(value).casefold().replace('ё', 'е')
 
 
+def _name_matches(needle, display):
+    name = _fold(display)
+    if not needle or not name:
+        return False
+    if needle in name:
+        return True
+    # Match surname + initial(s) even if the display order is reversed.
+    # Take the longest prefix first so that a shorter one cannot steal its word.
+    parts = needle.split()
+    if len(parts) < 2 or not all(p.isalpha() for p in parts):
+        return False
+    words = name.split()
+    if len(parts) > len(words):
+        return False
+    for part in sorted(parts, key=len, reverse=True):
+        for i, word in enumerate(words):
+            if word.startswith(part):
+                words.pop(i)
+                break
+        else:
+            return False
+    return True
+
+
 def _phone_needles(query, minimum=1):
     """Digit variants of a query typed as a phone (+7/8, spaces, dashes, brackets)."""
-    if not isinstance(query, str) or re.search(r'[^\d\s()+.\-]', query):
+    if not isinstance(query, str) or re.search(r'[^\d\s()+.\-\u2010-\u2014\u2212]', query):
         return ()
     digits = re.sub(r'\D', '', query)
     if len(digits) < minimum:
@@ -30,12 +54,14 @@ def _phone_needles(query, minimum=1):
     return tuple(variants)
 
 
-def contact_matches(query, display, phone, *, minimum_digits=1):
+def contact_matches(query, display, phone, *, minimum_digits=1, profile_name=None):
     """Return 'name', 'phone' or None for one address-book row; no I/O."""
     needle = _fold(query).strip()
-    if needle and needle in _fold(display):
+    if _name_matches(needle, display) or _name_matches(needle, profile_name):
         return 'name'
     digits = re.sub(r'\D', '', phone) if isinstance(phone, str) else ''
+    if len(digits) == 11 and digits.startswith('8') and not phone.lstrip().startswith('+'):
+        digits = '7' + digits[1:]
     if digits and any(value in digits for value in _phone_needles(query, minimum_digits)):
         return 'phone'
     return None
@@ -101,6 +127,24 @@ class SearchServiceMixin:
         if client is not self.client or self.search_context() is not context:
             raise SearchUnavailable('Сессия изменилась. Результаты поиска не применены.')
 
+    def _saved_phone_hit(self, query, owner):
+        """The owner profile can have a phone even without an address-book row."""
+        if not _phone_needles(query, minimum=4):
+            return None
+        try:
+            profile = self.store.load_profile()
+            if (profile is None or type(profile.id) is not int or profile.id != owner
+                    or not contact_matches(query, '', profile.phone, minimum_digits=4)):
+                return None
+            saved = self.dialog_for_contact(owner)
+        except (AttributeError, ValueError):
+            return None
+        if saved is None or saved.id != 0:
+            return None
+        row = _item(section='CHATS', chat_id=saved.id, cached=saved)
+        row['preview'] = profile.phone
+        return row
+
     def _local_contact_hits(self, query):
         """Address-book rows of this owner matched by saved name or phone.
 
@@ -124,7 +168,8 @@ class SearchServiceMixin:
                 continue
             title = _text(getattr(contact, 'display', None))
             phone = _text(getattr(contact, 'phone', None))
-            matched = contact_matches(query, title, phone, minimum_digits=4)
+            matched = contact_matches(query, title, phone, minimum_digits=4,
+                                      profile_name=getattr(contact, 'profile_name', None))
             if matched is None:
                 continue
             try:
@@ -171,8 +216,12 @@ class SearchServiceMixin:
         if marker is None:
             folded = _fold(query)
             for chat in known.values():
-                if folded in _fold(chat.display):
+                if _name_matches(folded, chat.display):
                     items.append(_item(section='CHATS', chat_id=chat.id, cached=chat))
+            if 0 in known:
+                saved = self._saved_phone_hit(query, context.owner_id)
+                if saved is not None:
+                    items.append(saved)
             items.extend(self._local_contact_hits(query))
         unavailable = 0
         for row in messages['result']:

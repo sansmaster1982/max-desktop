@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import math
+import ntpath
 from collections import OrderedDict
 from html import escape
 from types import MappingProxyType
@@ -48,7 +49,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.models import Attach, Message, control_event_caption
+from ...core.models import Attach, Message, control_event_caption, parse_message_link
 from ...core.i18n import normalize_language, tr
 from ...core.message_presentation import normalized_button_rows, safe_web_url
 from ..message_links import open_web_link, set_literal_message_text
@@ -61,6 +62,7 @@ from .line_icon import line_icon
 from ..timeline_photos import PhotoPreview, photo_identity
 
 _STATUS = {"pending": "🕓", "sent": "✓", "failed": "⚠", "unknown": "?"}
+_UPLOAD_STATUS = {'pending': 'Отправляется…', 'failed': 'Не отправлено', 'unknown': 'Отправка не подтверждена'}
 _ICON = {"PHOTO": "🖼", "VIDEO": "🎬", "VIDEO_MSG": "🎬", "AUDIO": "🎤", "FILE": "📎", "STICKER": "🌟"}
 
 
@@ -96,6 +98,21 @@ class _ServiceText(_MessageText):
     def sizeHint(self):  # noqa: N802
         width = min(360, self.fontMetrics().horizontalAdvance(self.text()))
         return QSize(width, max(self.fontMetrics().height(), self.heightForWidth(max(1, width))))
+
+
+class _ReplyPreview(_ElidedLabel):
+    """Let a short answer grow to fit one line of quoted text."""
+    def sizeHint(self):  # noqa: N802
+        width = min(360, self.fontMetrics().horizontalAdvance(self._full_text) + 14)
+        return QSize(width, super().sizeHint().height())
+
+    def minimumSizeHint(self):  # noqa: N802
+        return QSize(0, super().minimumSizeHint().height())
+
+    def _fit(self):
+        # Elide within the padded area to leave room for the quote stripe.
+        QLabel.setText(self, self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, self.contentsRect().width()))
 
 
 class _ThemedBubbleFrame(QFrame):
@@ -137,8 +154,10 @@ class MessageBubble(QWidget):
         *,
         on_open_media: Optional[Callable[[Message, Attach], None]] = None,
         on_play_voice: Optional[Callable[[Message, Attach], None]] = None,
+        voice_unplayed: set[int] | None = None,
         on_reaction: Optional[Callable[[Message, Optional[str]], None]] = None,
         on_open_app: Optional[Callable[[Message, int, int, int], None]] = None,
+        on_file_menu: Optional[Callable] = None,
         file_actions: Optional[dict[int, dict]] = None,
         font_scale: str = 'large',
         chat_preset: Optional[str] = None,
@@ -149,12 +168,18 @@ class MessageBubble(QWidget):
         self.msg = msg
         self._photo_language = normalize_language(language)
         self._file_language = normalize_language(language)
+        self._upload_status = (_UPLOAD_STATUS.get(msg.status) if msg.outgoing and msg.id is None
+                               and msg.display_source == 'outer' else None)
+        self._upload_label = None
         self._photo_bindings = {}
+        self._unavailable_videos = []
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._on_open_media = on_open_media
         self._on_play_voice = on_play_voice
+        self._voice_dots: dict[int, QLabel] = {}
         self._on_reaction = on_reaction
         self._on_open_app = on_open_app
+        self._on_file_menu = on_file_menu
         self._file_message = msg
         self._file_message_identity = self._message_file_identity(msg)
         self._file_bindings = {}
@@ -201,6 +226,25 @@ class MessageBubble(QWidget):
         v.setContentsMargins(12, 8, 12, 6)
         v.setSpacing(5)
 
+        self.reply_message_id = None
+        self._reply_preview = None
+        self._reply_placeholder = False
+        link = msg.link
+        if (msg.display_source == 'outer' and isinstance(link, dict) and link.get('type') == 'REPLY'
+                and 'message' not in link and parse_message_link(link, chat_id=msg.chat_id, message_id=msg.id)):
+            # A post-scoped reference cannot be resolved in the general chat timeline.
+            if 'postId' not in link:
+                self.reply_message_id = link['messageId']
+            quote = self._reply_preview = _ReplyPreview()
+            quote.setObjectName('MessageReplyPreview')
+            quote.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            quote.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+            quote.setOpenExternalLinks(False)
+            quote.setStyleSheet(f'color:{fg};font-size:{chat_message_font_pixels(font_scale) - 2}px;'
+                                f'border-left:3px solid {self._link_color or fg};padding:2px 0 2px 7px;')
+            v.addWidget(quote)
+            self.set_reply_preview(None)
+
         # Display selection is shared with the bound FILE service. A forwarded
         # attachment index must never accidentally select the outer array.
         selected_attaches = msg.display_attaches
@@ -235,10 +279,20 @@ class MessageBubble(QWidget):
                                and first.control_message
                                else control_event_caption(getattr(first, 'control_event', None)))
 
+        unplayed = {i for i in (voice_unplayed or ()) if type(i) is int and i >= 0}
         for index, attach in enumerate(selected_attaches):
             if attach.type in ('CONTROL', 'INLINE_KEYBOARD'):
                 continue  # Service metadata is not a downloadable media card.
-            v.addWidget(self._build_attach(attach, fg, sub, index))
+            v.addWidget(self._build_attach(attach, fg, sub, index, voice_unplayed=index in unplayed))
+
+        # FILE has its own status line. Other uploads retain the outcome next
+        # to the attachment when the transient error dialog has been closed.
+        if self._upload_status and any(a.is_voice or a.is_video or a.is_image for a in selected_attaches):
+            self._upload_label = _ServiceText(tr(self._upload_status, self._file_language))
+            self._upload_label.setObjectName('MessageUploadStatus')
+            self._upload_label.setWordWrap(True)
+            self._upload_label.setStyleSheet(f'color:{sub};font-size:12px;')
+            v.addWidget(self._upload_label)
 
         if control_caption is not None:
             service = _ServiceText()
@@ -306,7 +360,9 @@ class MessageBubble(QWidget):
                 reaction_row.addStretch(1)
                 v.addLayout(reaction_row)
 
-        footer = QLabel(self._footer_text())
+        self._peer_read = False
+        footer = self._footer = QLabel(self._footer_text())
+        footer.setObjectName('MessageFooter')
         footer.setAlignment(Qt.AlignmentFlag.AlignRight)
         footer.setStyleSheet(f"color:{sub}; font-size:11px;")
         v.addWidget(footer)
@@ -318,10 +374,37 @@ class MessageBubble(QWidget):
             out.addWidget(bubble)
             out.addStretch(1)
 
+    def set_reply_preview(self, source: Message | None) -> None:
+        """Use only the matching source in this chat, without rendering its actions."""
+        quote = self._reply_preview
+        if quote is None or not isValid(quote):
+            return
+        caption = ''
+        if (isinstance(source, Message) and type(source.id) is int and source.id == self.reply_message_id
+                and type(source.chat_id) is int and type(self.msg.chat_id) is int
+                and source.chat_id == self.msg.chat_id and source.status == 'sent'):
+            preview = source.preview
+            if isinstance(preview, str):
+                caption = ' '.join(preview[:180].split())
+                if caption and len(preview) > 180:
+                    caption = caption[:179].rstrip() + '…'
+        self._reply_placeholder = not caption
+        caption = caption or tr('Ответ на сообщение', self._file_language)
+        if quote.accessibleName() != caption:
+            quote.setText(caption)
+            quote.setAccessibleName(caption)
+            quote.updateGeometry()
+
+    def set_peer_read(self, read: bool) -> None:
+        if self._peer_read != read:
+            self._peer_read = read
+            self._footer.setText(self._footer_text())
+
     def _footer_text(self) -> str:
         t = fmt_time_hm(self.msg.time_ms)
         if self.msg.outgoing:
-            return f"{t}  {_STATUS.get(self.msg.status, '')}"
+            status = '✓✓' if self._peer_read and self.msg.status == 'sent' else _STATUS.get(self.msg.status, '')
+            return f"{t}  {status}"
         return t
 
     def _react(self, emoji: Optional[str]) -> None:
@@ -337,7 +420,8 @@ class MessageBubble(QWidget):
             if isValid(preview):
                 preview.retranslate(self._photo_language)
 
-    def _build_attach(self, attach: Attach, fg: str, sub: str, attachment_index=None) -> QWidget:
+    def _build_attach(self, attach: Attach, fg: str, sub: str, attachment_index=None, *,
+                      voice_unplayed=False) -> QWidget:
         if attach.type == 'CONTROL':
             label = QLabel('Системное сообщение')
             label.setTextFormat(Qt.TextFormat.PlainText)
@@ -350,8 +434,14 @@ class MessageBubble(QWidget):
             return self._forward_attachment(attach, fg, sub)
         if attach.type == 'SHARE':
             return self._share_card(attach, fg, sub)
+        if attach.is_video and attach.deleted:
+            label = QLabel(self._unavailable_video_text())
+            label.setObjectName('MessageUnavailableVideo')
+            label.setStyleSheet(f'color:{fg};')
+            self._unavailable_videos.append(label)
+            return label
         if attach.is_voice:
-            return self._voice_widget(attach, fg, sub)
+            return self._voice_widget(attach, fg, attachment_index, voice_unplayed)
         if attach.is_image and not attach.deleted and attach.local_path and os.path.isfile(attach.local_path):
             return self._image_thumb(attach)
         if attach.is_image:
@@ -496,7 +586,7 @@ class MessageBubble(QWidget):
                 and self._file_identity(binding[0]) == binding[1])
 
     def _file_allowed(self, action, index):
-        if not self._file_current(index):
+        if self._upload_status or not self._file_current(index):
             return False
         capability = self._file_actions.get(index, {})
         if action == 'save':
@@ -510,15 +600,25 @@ class MessageBubble(QWidget):
             self.file_action_requested.emit(action, self.msg, index)
 
     def retranslate_file_actions(self, language):
-        """Relabel captured FILE presentation, never recompute permission or IO."""
+        """Relabel captured media controls without changing permissions or doing IO."""
         if not isValid(self):
             return
         language = normalize_language(language)
         if language != self._file_language:
             self._file_language = language
+            if self._reply_placeholder:
+                self.set_reply_preview(None)
             self._dismiss_file_menu()
         if not isValid(self):
             return
+        if self._upload_label is not None and isValid(self._upload_label):
+            self._upload_label.setText(tr(self._upload_status, self._file_language))
+        for label in self._unavailable_videos:
+            if isValid(label):
+                label.setText(self._unavailable_video_text())
+        for dot in self._voice_dots.values():
+            if isValid(dot):
+                self._label_unplayed_voice(dot)
         for presentation in tuple(self._file_presentations.values()):
             self._render_file_presentation(presentation)
 
@@ -526,7 +626,7 @@ class MessageBubble(QWidget):
         primary, more, title, details, size, status_source, title_source = presentation
         if not all(isValid(widget) for widget in (primary, more, title, details)):
             return
-        primary.setAccessibleName(tr('Сохранить файл', self._file_language))
+        primary.setAccessibleName(tr(self._upload_status or 'Сохранить файл', self._file_language))
         more.setAccessibleName(tr('Действия с файлом', self._file_language))
         more.setToolTip(tr('Действия с файлом', self._file_language))
         if title_source is not None:
@@ -581,16 +681,20 @@ class MessageBubble(QWidget):
         column.setSpacing(3)
         title = _ElidedLabel()
         title.setObjectName('MessageFileName')
-        filename = capability.get('file_name')
-        title_source = 'Файл' if not (isinstance(filename, str) and filename) and not attach.file_name else None
-        title.setText(filename if isinstance(filename, str) and filename else attach.label)
-        title.setAccessibleName(filename if isinstance(filename, str) else attach.label)
-        title.setToolTip('<qt>' + escape(filename if isinstance(filename, str) else attach.label) + '</qt>')
+        filename = capability.get('file_name') or attach.file_name
+        if self._upload_status and not filename and isinstance(attach.local_path, str):
+            # Older unsent rows only stored the path. Display its basename
+            # without reading it or granting any server file capabilities.
+            filename = ntpath.basename(attach.local_path)
+        title_source = None if filename else 'Файл'
+        title.setText(filename or 'Файл')
+        title.setAccessibleName(filename or 'Файл')
+        title.setToolTip('<qt>' + escape(filename or 'Файл') + '</qt>')
         title.setStyleSheet(f'color:{fg};font-weight:600;font-size:14px;')
         column.addWidget(title)
         display_size = (attach.size if type(attach.size) in (int, float)
                         and math.isfinite(attach.size) and attach.size >= 0 else None)
-        status_source = ('Файл удалён' if capability.get('deleted') is True else
+        status_source = self._upload_status or ('Файл удалён' if capability.get('deleted') is True else
                          'Сохранить файл' if self._file_allowed('save', index) else 'Скачивание недоступно')
         details = _ElidedLabel()
         details.setObjectName('MessageFileMeta')
@@ -618,14 +722,21 @@ class MessageBubble(QWidget):
         more.clicked.connect(lambda _checked=False, bound=index, anchor=more:
                              self.open_file_menu(bound, anchor.mapToGlobal(anchor.rect().bottomLeft())))
         layout.addWidget(more)
-        for widget in (frame, primary):
+        for widget in (frame, primary, more):
             widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             widget.customContextMenuRequested.connect(lambda point, bound=index, anchor=widget:
-                                                     self.open_file_menu(bound, anchor.mapToGlobal(point)))
+                                                     self._file_context_menu(bound, anchor.mapToGlobal(point)))
         presentation = (primary, more, title, details, display_size, status_source, title_source)
         self._file_presentations[index] = presentation
         self._render_file_presentation(presentation)
         return frame
+
+    def _file_context_menu(self, index, position):
+        if self._on_file_menu is None:
+            self.open_file_menu(index, position)
+        elif self._file_current(index):
+            self._dismiss_file_menu()
+            self._on_file_menu(self, index, position)
 
     def _dismiss_file_menu(self):
         self._file_menu_epoch += 1
@@ -696,6 +807,9 @@ class MessageBubble(QWidget):
         layout.addWidget(details)
         return card
 
+    def _unavailable_video_text(self):
+        return f"{tr('Видео', self._file_language)} · {tr('Недоступно', self._file_language)}"
+
     def _media_card(self, attach: Attach, fg: str, sub: str) -> QWidget:
         card = _ClickableFrame()
         card.setStyleSheet("border-radius:10px;")
@@ -724,7 +838,20 @@ class MessageBubble(QWidget):
         card.clicked.connect(lambda: self._open_media(attach))
         return card
 
-    def _voice_widget(self, attach: Attach, fg: str, sub: str) -> QWidget:
+    def _label_unplayed_voice(self, dot: QLabel) -> None:
+        label = tr('Не прослушано', self._file_language)
+        dot.setToolTip(label)
+        dot.setAccessibleName(label)
+
+    def mark_voice_played(self, index: int) -> None:
+        """Clear just this indicator once the player reports actual playback."""
+        if not isValid(self) or type(index) is not int:
+            return
+        dot = self._voice_dots.pop(index, None)
+        if dot is not None and isValid(dot):
+            dot.hide()
+
+    def _voice_widget(self, attach: Attach, fg: str, index: int, unplayed: bool) -> QWidget:
         card = _ClickableFrame()
         lay = QHBoxLayout(card)
         lay.setContentsMargins(4, 4, 10, 4)
@@ -738,18 +865,31 @@ class MessageBubble(QWidget):
         lay.addWidget(play)
         info = QLabel(f"Голосовое · {fmt_duration(attach.duration_ms)}")
         info.setStyleSheet(f"color:{fg};")
-        lay.addWidget(info, 1)
+        lay.addWidget(info)
+        if (unplayed and attach.type == 'AUDIO' and not attach.deleted
+                and not self.msg.outgoing and self.msg.display_source == 'outer'
+                and type(self.msg.id) is int and -(2**63) <= self.msg.id < 2**63
+                and self.msg.status == 'sent'):
+            dot = QLabel()
+            dot.setObjectName('VoiceUnplayed')
+            dot.setProperty('attachmentIndex', index)
+            dot.setFixedSize(8, 8)
+            dot.setStyleSheet('#VoiceUnplayed {background:#0085FF;border-radius:4px;}')
+            self._label_unplayed_voice(dot)
+            self._voice_dots[index] = dot
+            lay.addWidget(dot)
+        lay.addStretch(1)
         card.clicked.connect(lambda: self._play_voice(attach))
         return card
 
     def _open_media(self, attach: Attach) -> None:
-        if self.msg.display_source != 'outer' or attach.type in ('FILE', 'CONTROL'):
+        if self.msg.display_source != 'outer' or attach.deleted or attach.type in ('FILE', 'CONTROL'):
             return  # FILE has explicit intent; CONTROL is never a media action.
         if self._on_open_media:
             self._on_open_media(self.msg, attach)
 
     def _play_voice(self, attach: Attach) -> None:
-        if self.msg.display_source == 'outer' and self._on_play_voice:
+        if self.msg.display_source == 'outer' and not attach.deleted and self._on_play_voice:
             self._on_play_voice(self.msg, attach)
 
 

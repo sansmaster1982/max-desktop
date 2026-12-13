@@ -24,6 +24,7 @@ class Avatar(QWidget):
         self._size = size
         self._initials = "#"
         self._identity = None
+        self._saved = False
         self._c1 = "#4FC3F7"
         self._c2 = "#2B7FFF"
         self._photo = QPixmap()
@@ -33,11 +34,19 @@ class Avatar(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setObjectName('Avatar')
 
-    def set_identity(self, name: str | None, key=None) -> None:
+    def set_chat(self, chat) -> None:
+        saved = (type(chat.id) is int and chat.id == 0 and getattr(chat, 'chat_type', None) == 'DIALOG'
+                 and not getattr(chat, 'is_group', False) and not getattr(chat, 'is_channel', False))
+        self.set_identity(chat.display, chat.id, saved=saved)
+        if not saved:
+            self.set_photo(getattr(chat, 'avatar_url', None))
+
+    def set_identity(self, name: str | None, key=None, *, saved=False) -> None:
         identity = key if key is not None else name
-        if identity != self._identity:
+        if identity != self._identity or self._saved != saved:
             self._photo = QPixmap()
             self._photo_source = ''
+        self._saved = saved
         self._identity = identity
         self._initials = initials(name)
         self._c1, self._c2 = avatar_colors(identity)
@@ -130,7 +139,26 @@ class Avatar(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(0.5, 0.5, self._size - 1, self._size - 1)
 
-        if not self._photo.isNull():
+        if self._saved:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor('#0085FF'))
+            painter.drawEllipse(rect)
+            painter.save()
+            painter.scale(self._size / 40, self._size / 40)
+            mark = QPainterPath()
+            mark.moveTo(13, 29)
+            mark.lineTo(13, 13)
+            mark.quadTo(13, 10, 16, 10)
+            mark.lineTo(24, 10)
+            mark.quadTo(27, 10, 27, 13)
+            mark.lineTo(27, 29)
+            mark.quadTo(27, 31, 25, 30)
+            mark.lineTo(20, 26)
+            mark.lineTo(15, 30)
+            mark.quadTo(13, 31, 13, 29)
+            painter.fillPath(mark, QColor('#FFFFFF'))
+            painter.restore()
+        elif not self._photo.isNull():
             path = QPainterPath()
             path.addEllipse(rect)
             painter.save()

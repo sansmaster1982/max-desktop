@@ -82,11 +82,19 @@ def _localized_info_status(source, language, values=None, values_sources=None):
             'action_status_values_sources': values_sources}
 
 
+class _ChatList(QListWidget):
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        # Qt can resize the item rectangles without resizing setItemWidget()
+        # rows. Keep the right-aligned time and unread badge inside the viewport.
+        self.updateEditorGeometries()
+
+
 class MainWindow(ContactProfileMixin, QMainWindow):
     # Кросс-потоковые сигналы для push (emit из читающего потока — безопасно).
     sig_message = Signal(object)
     sig_message_changed = Signal(object)
-    sig_chat_changed = Signal(int)
+    sig_chat_changed = Signal(object)  # MAX dialog IDs can exceed Qt int32.
     sig_state = Signal(object)
     sig_config_changed = Signal()
     sig_incoming_call = Signal(object)
@@ -203,7 +211,7 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         self.folder_rail.setWidgetResizable(True)
         self.folder_rail.setFrameShape(QFrame.Shape.NoFrame)
         self.folder_rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.folder_rail.setMaximumHeight(220)
+        self.folder_rail.setMaximumHeight(3 * RailButton.ROW_HEIGHT)
         self.folder_rail.hide()
         folder_host = QWidget()
         self._folder_buttons_layout = QVBoxLayout(folder_host)
@@ -293,7 +301,7 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         self.folder_status.hide()
         sb.addWidget(self.folder_status)
 
-        self.chat_list = QListWidget()
+        self.chat_list = _ChatList()
         self.chat_list.setObjectName('ChatList')
         self.chat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.chat_list.setSpacing(0)
@@ -322,6 +330,7 @@ class MainWindow(ContactProfileMixin, QMainWindow):
 
         # Область переписки.
         self.chat_view = ChatView(self.service, self.settings)
+        self.chat_view.local_day_changed.connect(self._refresh_relative_dates)
         self.chat_view.chat_touched.connect(self._on_chat_touched)
         self.chat_view.call_requested.connect(self._open_call)
         self.chat_view.info_requested.connect(self._open_chat_header_info)
@@ -339,6 +348,13 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         layout.addWidget(self._workspace_pages, 1)
         self.setCentralWidget(shell)
         self._apply_local_language()
+
+    def _refresh_relative_dates(self):
+        for row in self.chat_list.findChildren(ChatListItem):
+            row.refresh_time()
+        preview = self._chat_preview_dialog
+        if preview is not None and isValid(preview):
+            preview.refresh_dates()
 
     def _section_caption(self, section):
         source = {'all': 'Чаты', 'new': 'Новые', 'channels': 'Каналы'}.get(section)
@@ -372,6 +388,8 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             button.setAccessibleName(tr(source, language))
         self.chat_view.retranslate_message_actions(language)
         self.chat_view.retranslate_media(language)
+        if getattr(self, '_connection_label', None):
+            self.state_dot.setToolTip(tr(self._connection_label, language))
         controller = self._info_file_controller
         if controller is not None and isValid(controller):
             controller.retranslate(language)
@@ -509,6 +527,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
 
     def _on_config_changed(self):
         self._notifications.clear()
+        # Per-chat mute settings may arrive after the initial folder snapshot.
+        if self._search_enabled:
+            self._schedule_reload()
         self.chat_view.update_call_availability()
         if self._settings_workspace is not None:
             self._settings_workspace.on_config_changed()
@@ -560,6 +581,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
     def _on_message_changed(self, event):
         if not self._message_change_current(event):
             return
+        preview = self._chat_preview_dialog
+        if preview is not None and isValid(preview):
+            preview.refresh_deletions(event)
         binding = self.chat_view.message_change_binding(event.chat_id) if isValid(self.chat_view) else None
         if binding is not None:
             try:
@@ -595,7 +619,10 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         }
         color, tip = colors.get(state, ("#8A93A6", ""))
         self.state_dot.setStyleSheet(f"background:transparent;color:{color};font-size:8px;")
-        self.state_dot.setToolTip(tip)
+        self._connection_label = tip
+        self.state_dot.setToolTip(tr(tip, getattr(self.settings, 'ui_language', 'ru')))
+        if state is ConnectionState.CONNECTED and self._search_enabled:
+            self.chat_view.refresh_after_reconnect()
 
     def _on_auth_invalid(self) -> None:
         """MAX завершил или отверг сессию. Сохранённый вход сервис не удаляет —
@@ -634,21 +661,62 @@ class MainWindow(ContactProfileMixin, QMainWindow):
                 self.chat_view.refresh_chat_metadata(active_chat, metadata_binding)
         # Rail badges count unread conversations, while each row keeps its
         # unread-message count. Use the same qA/JA projection as server folders.
-        builtins = {}
-        for key, identity, filters in (('all', 'all.chat.folder', []),
-                                      ('new', '__desktop_unread_projection__', [0]),
-                                      ('channels', 'chat.channel.folder', [2])):
+        def project(identity, title, filters):
             try:
-                projection = self.service.get_folder_view(
-                    {'id': identity, 'title': key, 'filters': filters}, all_chats)
-                if not isinstance(projection, dict) or not isinstance(projection.get('chatIds'), list):
-                    projection = None
+                view = self.service.get_folder_view(
+                    {'id': identity, 'title': title, 'filters': filters}, all_chats)
             except (AttributeError, ValueError):
-                projection = None
-            builtins[key] = projection
+                return None
+            if isinstance(view, dict) and isinstance(view.get('chatIds'), list):
+                return view
+            return None
+
+        builtins = {
+            'all': project('all.chat.folder', 'all', []),
+            'new': project('__desktop_unread_projection__', 'new', [0]),
+            'channels': project('chat.channel.folder', 'channels', [2]),
+        }
+        # Filter 0 includes manually marked chats, and omits hidden and removed rows.
+        unread_ids = (set(builtins['new']['chatIds']) if builtins['new'] is not None
+                      else {chat.id for chat in all_chats if chat.unread > 0})
+        row_badges = (builtins['all'] or {}).get('rowBadges', {})
+        unmuted_ids = None
+
+        def projected_count(view, *, all_folder):
+            nonlocal unmuted_ids
+            count = view.get('unreadCount', 0)
+            if count is not None:
+                return count if type(count) is int and count >= 0 else 0
+            # One unresolved row can invalidate the total. Count only confirmed
+            # unread members, never unknown membership or missing favorites.
+            known = unread_ids.intersection(view['chatIds'])
+            if all_folder and known:
+                known.discard(0)
+                if unmuted_ids is None:
+                    # Filter 11 requires an explicit unmuted state. A missing
+                    # CONFIG.chats cannot be inferred from a default False.
+                    unmuted = project('__desktop_unmuted_projection__', 'unmuted', [11])
+                    unmuted_ids = set(unmuted['chatIds']) if unmuted is not None else set()
+                known.intersection_update(unmuted_ids)
+            return len(known)
+
+        def show_count(button, view, *, all_folder):
+            count = projected_count(view, all_folder=all_folder)
+            # The unread state can be known before the mute preferences. Don't
+            # invent an unmuted total or flag a confirmed muted/saved chat.
+            dot = (all_folder and not count and view.get('unreadCount') is None and any(
+                identity != 0 and identity in unread_ids and badge.muted is None
+                for identity, badge in view.get('rowBadges', {}).items()))
+            button.set_counter(count, unread_dot=dot)
+            if not all_folder:
+                return
+            hint = tr('Новые', getattr(self.settings, 'ui_language', 'ru')) if dot else ''
+            button.setAccessibleDescription(hint)
+            button.setToolTip(f'{button.label.text()} • {hint}' if dot else button.label.text())
+
+        for key, projection in builtins.items():
             if projection is not None:
-                count = projection.get('unreadCount')
-                self.nav_buttons[key].set_counter(count if type(count) is int and count >= 0 else 0)
+                show_count(self.nav_buttons[key], projection, all_folder=key == 'all')
             else:
                 # Local-only/offline adapters have no canonical folder DTOs.
                 # Their known row flags still must not sum message counters.
@@ -665,12 +733,10 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             except Exception:
                 view = {'chatIds': [], 'complete': False, 'unreadCount': None, 'hidden': None}
             folder_views[key] = view
-            self.nav_buttons[key].set_counter(view.get('unreadCount') or 0)
+            show_count(self.nav_buttons[key], view, all_folder=folder['id'] == 'all.chat.folder')
             self.nav_buttons[key].setVisible(view.get('hidden') is not True or key == self._section)
         if self._section == 'new':
-            projection = builtins['new']
-            chats = ([chat for chat in chats if chat.id in set(projection['chatIds'])]
-                     if projection is not None else [chat for chat in chats if chat.unread > 0])
+            chats = [chat for chat in chats if chat.id in unread_ids]
         elif self._section == 'channels':
             chats = [chat for chat in chats if _is_channel(chat)]
         elif self._section in folder_views:
@@ -697,15 +763,15 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             for i, chat in enumerate(chats):
                 w = self.chat_list.itemWidget(self.chat_list.item(i))
                 if isinstance(w, ChatListItem):
-                    w.update_from(chat)
+                    w.update_from(chat, badge=row_badges.get(chat.id))
             return
 
         self.chat_list.clear()
         for chat in chats:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, chat.id)
-            row = ChatListItem(chat)
-            item.setSizeHint(row.sizeHint())
+            row = ChatListItem(chat, badge=row_badges.get(chat.id))
+            item.setSizeHint(QSize(0, row.height()))  # Width follows the viewport, including its scrollbar.
             self.chat_list.addItem(item)
             self.chat_list.setItemWidget(item, row)
             if chat.id == self._current_chat_id:
@@ -783,9 +849,19 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         if self._bind_search_context() is not previous:
             return
         if chat is not None:
+            # A chat pick ends global search. Keep message matches available
+            # for jumping between hits, and never select a row by its title.
+            pick_chat = row.get('section') != 'MESSAGES'
+            if pick_chat and self.search.text():
+                self.search.clear()
+                # textChanged synchronously reloads the list and may rebind it.
+                if self._bind_search_context() is not previous:
+                    return
             self._show_chat_workspace()
             self._current_chat_id = chat.id
             self._close_conversation_info()
+            if pick_chat:
+                self._reveal_chat_row(chat.id)
             self.chat_view.open_chat(chat, message_id=row.get('message_id'), time_ms=row.get('time_ms'))
             return
         if contact_hit and callable(getattr(self.service, 'contact_context', None)):
@@ -2648,12 +2724,17 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         self._close_conversation_info()
         self._current_chat_id = actual.id
         self.chat_view.open_chat(actual)
+        self._reveal_chat_row(actual.id)
+
+    def _reveal_chat_row(self, chat_id):
         for index in range(self.chat_list.count()):
             item = self.chat_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == actual.id:
+            if item.data(Qt.ItemDataRole.UserRole) == chat_id:
                 self.chat_list.setCurrentItem(item)
                 self.chat_list.scrollToItem(item)
-                break
+                return
+        # The active folder may not contain this chat.
+        self.chat_list.setCurrentItem(None)
 
     def _contact_saved(self, contact):
         if not self._search_enabled:
