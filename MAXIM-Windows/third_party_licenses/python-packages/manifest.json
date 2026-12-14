@@ -78,6 +78,42 @@
       "version": "3.11.9",
       "file": "Python-3.11.9-LICENSE.txt",
       "sha256": "e502c6b880ff58d614901495a9009c136539cd0b1e2a2abb8fc00b934c203419"
+    },
+    {
+      "package": "cryptography",
+      "version": "51.0.1",
+      "file": "cryptography/LICENSE",
+      "sha256": "3e0c7c091a948b82533ba98fd7cbb40432d6f1a9acbf85f5922d2f99a93ae6bb"
+    },
+    {
+      "package": "cryptography",
+      "version": "51.0.1",
+      "file": "cryptography/LICENSE.APACHE",
+      "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe"
+    },
+    {
+      "package": "cryptography",
+      "version": "51.0.1",
+      "file": "cryptography/LICENSE.BSD",
+      "sha256": "602c4c7482de6479dd2e9793cda275e5e63d773dacd1eca689232ab7008fb4fb"
+    },
+    {
+      "package": "pycparser",
+      "version": "3.12",
+      "file": "pycparser/LICENSE",
+      "sha256": "0a9e78156ae8b96caf1b4f11ac2df424b83de29736f9e757630548a6272fdf90"
+    },
+    {
+      "package": "cffi",
+      "version": "2.1.1",
+      "file": "cffi/LICENSE",
+      "sha256": "5ba24ddc57067f9249add644c3afc41a5d6dc37e23433ef759d95df370b0af63"
+    },
+    {
+      "package": "zxing-cpp",
+      "version": "3.2.2",
+      "file": "zxing-cpp/LICENSE",
+      "sha256": "2e54cd84a645bea25943c75dd8ae67cb291e66a47a11578333c9b4b3b6b86c85"
     }
   ]
 }

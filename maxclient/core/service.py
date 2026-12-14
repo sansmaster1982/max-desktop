@@ -17,7 +17,8 @@ import threading
 import time
 import uuid
 from collections import deque, OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from functools import cached_property
 from typing import Callable, NamedTuple, Optional
 from urllib.parse import urlsplit
 
@@ -29,6 +30,10 @@ from ..protocol.settings_contracts import privacy_values, user_setting_values, c
 from ..protocol.errors import MaxUploadError
 from ..protocol.uploader import AttachKind, upload_and_build_attach
 from .config import AppPaths, Session, Settings, _load_or_create_device_profile
+from .dark_chats import DarkChats
+from .dark_files import InvalidEnvelope, encrypted_upload, transform_file
+from .dark_message import encrypt_text
+from .file_download_transport import capture_target
 from .models import Attach, Chat, Contact, Message, Profile, message_chat_matches
 from .photo_prepare import prepare_photo
 from .store import Store
@@ -249,6 +254,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         self.settings = settings
         self.session = session
         self.store = Store(paths.db_file)
+        if getattr(paths, 'dir', None) and str(paths.db_file) != ':memory:':
+            self.dark_chats = DarkChats(paths.dir / 'dark_chats.json')
         # Отправки, оборванные закрытием программы, завершиться уже не могут.
         try:
             self.store.settle_interrupted_messages()
@@ -329,6 +336,11 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
     @property
     def my_id(self) -> Optional[int]:
         return self.session.my_user_id
+
+    @cached_property
+    def dark_chats(self) -> DarkChats:
+        """A service with no persistent profile uses its own volatile settings."""
+        return DarkChats()
 
     def _mark_processed(self, mid: int) -> bool:
         """Отметить id обработанным. False — уже обрабатывали (дубль)."""
@@ -423,6 +435,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             raise MaxLoginFailed("LOGIN не вернул идентификатор профиля")
         cache_changed = self.store.bind_owner(prof.id)
         if cache_changed or (prev_uid is not None and prof.id != prev_uid):
+            self.dark_chats.lock_all()
             self.log("account changed: clearing local cache")
             self._invalidate_contacts()
             self._processed_ids.clear()
@@ -739,6 +752,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             self._invalidate_contacts()
 
     def logout(self) -> None:
+        self.dark_chats.lock_all()
         self._clear_incoming_calls()
         worker = getattr(self, '_chat_metadata_hydration', None)
         if worker is not None:
@@ -1809,13 +1823,51 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                     pass
         return None
 
-    def send_text(self, chat_id: int, text: str, *, context=None, on_pending=None) -> Message:
-        return self._send_text_bound(chat_id, text, context=context, on_pending=on_pending)
+    @contextmanager
+    def _sending(self, owner, chat_id, revision=None):
+        """Reserve the selected mode before touching the outbox or network.
 
-    def _send_text_bound(self, chat_id, text, *, context=None, reply_id=None, on_pending=None):
+        Only the ordinary composer supplies a revision. Legacy callers and
+        server-side actions can run solely while the chat is unprotected.
+        """
+        if revision is None:
+            current = self.dark_chats.snapshot(owner, chat_id)
+            if current.enabled or current.error:
+                raise ValueError('Это действие недоступно при включённом шифровании.')
+            revision = current.revision
+        with self.dark_chats.sending(owner, chat_id, revision) as state:
+            yield state
+
+    def _check_dark_send(self, owner, chat_id, state):
+        # Logout or a workstation lock can revoke even an active reservation.
+        if self.dark_chats.snapshot(owner, chat_id) != state:
+            raise ValueError('Чат заблокирован или пароль изменён. Проверьте режим отправки.')
+
+    def send_text(self, chat_id: int, text: str, *, context=None, on_pending=None,
+                  dark_revision: int | None = None) -> Message:
+        return self._send_text_bound(chat_id, text, context=context, on_pending=on_pending,
+                                     dark_revision=dark_revision)
+
+    def _send_text_bound(self, chat_id, text, *, context=None, reply_id=None, on_pending=None,
+                         dark_revision=None):
         if not isinstance(text, str) or not text.strip():
             raise ValueError('Введите текст сообщения')
         binding = self._contact_lookup_binding(context)
+        with self._sending(binding[0], chat_id, dark_revision) as state:
+            if state.enabled:
+                if reply_id is not None:
+                    raise ValueError('Ответ с цитатой недоступен при включённом шифровании.')
+                too_long = 'Зашифрованное сообщение слишком длинное. Отправьте текст файлом.'
+                if len(text) > 3072:
+                    raise ValueError(too_long)
+                text = encrypt_text(text, self.dark_chats.phrase(binding[0], chat_id, state.revision))
+                if len(text) > 4096:
+                    raise ValueError(too_long)
+                self._check_dark_send(binding[0], chat_id, state)
+            return self._deliver_text(chat_id, text, binding, reply_id, on_pending, state)
+
+    def _outgoing_peer(self, chat_id, binding, reply_id=None):
+        """Validate the destination before preparing text or a protected upload."""
         client = self._require_history_context(binding)
 
         def prepare():
@@ -1834,7 +1886,11 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             if reply_id is not None and self.store.message(chat_id, reply_id) is None:
                 raise ValueError('Исходное сообщение не относится к выбранному чату')
             return peer
-        peer = self._history_cache_write(binding, prepare)
+        return self._history_cache_write(binding, prepare)
+
+    def _deliver_text(self, chat_id, text, binding, reply_id, on_pending, state):
+        client = binding[1]
+        peer = self._outgoing_peer(chat_id, binding, reply_id)
         local_id = str(uuid.uuid4())
         pending = Message(
             chat_id=chat_id, sender=binding[0], text=text,
@@ -1853,6 +1909,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         reply_received = False
         try:
             self._require_history_context(binding)
+            self._check_dark_send(binding[0], chat_id, state)
             if reply_id is None:
                 res = client.send_message(chat_id, text, peer_user_id=peer,
                     allow_dialog_fallback=False, on_cid=track_send, expected_session=binding[2])
@@ -1878,21 +1935,22 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         return pending
 
     def reply_to_message(self, chat_id: int, message_id: int, text: str, *, context=None,
-                         on_pending=None) -> Message:
+                         on_pending=None, dark_revision: int | None = None) -> Message:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Введите текст ответа")
         if type(message_id) is not int:
             raise ValueError("Выберите сообщение для ответа")
         return self._send_text_bound(chat_id, text, context=context, reply_id=message_id,
-                                     on_pending=on_pending)
+                                     on_pending=on_pending, dark_revision=dark_revision)
 
     def edit_message(self, chat_id: int, message_id: int, text: str, *, context=None) -> dict:
         binding = self._message_mutation_binding(context)
-        client = self._require_history_context(binding)
-        result = client.edit_message(chat_id, message_id, text, expected_session=binding[2])
-        self._message_mutation_commit(binding, lambda: self._accept_message_ack(chat_id, result,
-            expected_message_id=message_id, binding=binding, notify=False), chat_id)
-        return result
+        with self._sending(binding[0], chat_id):
+            client = self._require_history_context(binding)
+            result = client.edit_message(chat_id, message_id, text, expected_session=binding[2])
+            self._message_mutation_commit(binding, lambda: self._accept_message_ack(chat_id, result,
+                expected_message_id=message_id, binding=binding, notify=False), chat_id)
+            return result
 
     def delete_messages(self, chat_id: int, message_ids: list[int], *, for_all: bool = False, context=None) -> dict:
         binding = self._message_mutation_binding(context)
@@ -1950,16 +2008,19 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 or any(type(identity) is not int for identity in message_ids)
                 or len(set(message_ids)) != len(message_ids)):
             raise ValueError("Выберите сообщения для пересылки без повторяющихся идентификаторов")
-        self._history_cache_write(binding, lambda: self._prime_peer(target_chat_id))
-        results = []
-        for identity in message_ids:
-            # The source schema forwards one message per packet. Stop at the
-            # first failure/unknown outcome; never retry or guess a batch DTO.
-            client = self._require_history_context(binding)
-            result = client.forward_message(source_chat_id, identity, target_chat_id, expected_session=binding[2])
-            self._message_mutation_commit(binding, lambda: self._accept_message_ack(target_chat_id, result,
-                outgoing=True, binding=binding, notify=False), target_chat_id)
-            results.append(result)
+        with ExitStack() as guards:
+            for chat_id in (source_chat_id, target_chat_id):
+                guards.enter_context(self._sending(binding[0], chat_id))
+            self._history_cache_write(binding, lambda: self._prime_peer(target_chat_id))
+            results = []
+            for identity in message_ids:
+                # The source schema forwards one message per packet. Stop at the
+                # first failure/unknown outcome; never retry or guess a batch DTO.
+                client = self._require_history_context(binding)
+                result = client.forward_message(source_chat_id, identity, target_chat_id, expected_session=binding[2])
+                self._message_mutation_commit(binding, lambda: self._accept_message_ack(target_chat_id, result,
+                    outgoing=True, binding=binding, notify=False), target_chat_id)
+                results.append(result)
         return {"chatId": results[-1]["chatId"],
                 "messageIds": [result["message"]["id"] for result in results], "responses": results}
 
@@ -1974,12 +2035,48 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         on_progress: Optional[Callable[[float], None]] = None,
         on_pending: Optional[Callable[[], None]] = None,
         context=None,
+        dark_revision: int | None = None,
+        dark_source=None,
     ) -> Message:
         upload_owner = self._upload_owner()
         owner, client, _epoch = upload_owner
         if context is not None and (getattr(client, 'authenticated_session', None) is not context
                                     or context.owner_id != owner):
             raise MaxUploadError(MEDIA_TARGET_CHANGED)
+        with self._sending(owner, chat_id, dark_revision) as state, ExitStack() as files:
+            if state.enabled:
+                if kind is not AttachKind.FILE or text != '' or duration_ms is not None:
+                    raise ValueError('При включённом шифровании отправьте файл без подписи.')
+                if context is None:
+                    context = self._history_read_context()[2]
+                self._require_history_context((owner, client, context))
+                try:
+                    expected = capture_target(path) if dark_source is None else dark_source
+                    payload = transform_file(path, expected,
+                        self.dark_chats.phrase(owner, chat_id, state.revision), sending=True)
+                except InvalidEnvelope:
+                    raise
+                except (OSError, ValueError):
+                    raise ValueError('Проверьте доступ, размер файла до 64 МиБ и пароль чата.') from None
+                self._check_dark_send(owner, chat_id, state)
+                path = files.enter_context(encrypted_upload(payload))
+                del payload
+                self._require_upload_owner(upload_owner)
+            elif dark_source is not None:
+                raise ValueError('Шифрование отключено. Выберите файл заново.')
+            return self._deliver_media(chat_id, path, kind, text, duration_ms, on_progress,
+                                       on_pending, context, upload_owner, state)
+
+    def _deliver_media(self, chat_id, path, kind, text, duration_ms, on_progress,
+                       on_pending, context, upload_owner, state):
+        owner, client, _epoch = upload_owner
+        binding = (owner, client, context) if context is not None else None
+        # One-shot .darkm sends also need strict addressing even though the
+        # chat toggle is off. A suffix cannot skip encryption in send_media.
+        strict = state.enabled or (isinstance(path, str) and path.casefold().endswith('.darkm'))
+        if strict and (binding is None or kind is not AttachKind.FILE or text != '' or duration_ms is not None):
+            raise ValueError('Выберите защищённый файл заново без подписи.')
+        peer = self._outgoing_peer(chat_id, binding) if strict else None
         local_id = str(uuid.uuid4())
         pending = Message(
             chat_id=chat_id, sender=owner, text=text,
@@ -1989,13 +2086,13 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                              file_name=ntpath.basename(path) if kind == AttachKind.FILE and path else None)],
         )
 
-        binding = (owner, client, context) if context is not None else None
         failed = self._stage_outgoing(pending, binding, on_pending)
         if failed is not None:
             return failed
         try:
             with _upload_source(path, kind, self._log_debug) as source:
                 self._require_upload_owner(upload_owner)
+                self._check_dark_send(owner, chat_id, state)
                 attach = upload_and_build_attach(
                     client, source, kind, duration_ms=duration_ms, on_progress=on_progress
                 )
@@ -2003,9 +2100,14 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             session = getattr(client, 'authenticated_session', None)
             if context is not None and session is None:
                 raise MaxUploadError(MEDIA_TARGET_CHANGED)
-            with self._metadata_lock, self.store.account_scope(owner):
-                self._require_upload_owner(upload_owner)
-                is_group = self._prime_peer(chat_id)
+            if strict:
+                if session is not context or self._outgoing_peer(chat_id, binding) != peer:
+                    raise MaxUploadError(MEDIA_TARGET_CHANGED)
+                fallback = False
+            else:
+                with self._metadata_lock, self.store.account_scope(owner):
+                    self._require_upload_owner(upload_owner)
+                    fallback = not self._prime_peer(chat_id)
 
             def track_send(cid):
                 with self._metadata_lock:
@@ -2013,9 +2115,10 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                     self.store.track_outgoing(chat_id, local_id, owner, cid, media=attach)
 
             self._require_upload_owner(upload_owner)
+            self._check_dark_send(owner, chat_id, state)
             res = client.send_message(
-                chat_id, text, attaches=[attach], allow_dialog_fallback=not is_group, expected_session=session,
-                on_cid=track_send
+                chat_id, text, attaches=[attach], allow_dialog_fallback=fallback,
+                expected_session=session, on_cid=track_send, peer_user_id=peer
             )
         except MaxWriteOutcomeUnknown as error:
             return self._pending_failure(pending, error, unknown=True)
@@ -2026,7 +2129,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         try:
             with self._metadata_lock, self.store.account_scope(owner):
                 self._require_upload_owner(upload_owner)
-                return self._accept_message_ack(chat_id, res, local_id=local_id, outgoing=True, upload=attach)
+                return self._accept_message_ack(chat_id, res, local_id=local_id, outgoing=True, upload=attach,
+                                                binding=binding if strict else None)
         except Exception:
             return self._pending_failure(pending, MaxWriteOutcomeUnknown(
                 'Действие отправлено, но его результат не установлен в текущей сессии. Проверьте чат.'
@@ -2064,11 +2168,11 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         self, chat_id: int, path: str, duration_ms: Optional[int] = None,
         on_progress: Optional[Callable[[float], None]] = None,
         on_pending: Optional[Callable[[], None]] = None,
-        *, context=None,
+        *, context=None, dark_revision: int | None = None,
     ) -> Message:
         return self.send_media(
             chat_id, path, AttachKind.AUDIO, duration_ms=duration_ms, on_progress=on_progress,
-            on_pending=on_pending, context=context,
+            on_pending=on_pending, context=context, dark_revision=dark_revision,
         )
 
     # ───────────────────────── download ─────────────────────────
@@ -3418,6 +3522,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
 
     def _on_auth_invalid(self) -> None:
         """Report an ended or rejected session without deleting the saved credential."""
+        self.dark_chats.lock_all()
         self._clear_incoming_calls()
         worker = getattr(self, '_chat_metadata_hydration', None)
         if worker is not None:
@@ -3428,6 +3533,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             self.on_auth_invalid()
 
     def shutdown(self) -> None:
+        self.dark_chats.lock_all()
         self._clear_incoming_calls()
         worker = getattr(self, '_chat_metadata_hydration', None)
         if worker is not None:

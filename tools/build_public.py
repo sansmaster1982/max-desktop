@@ -83,6 +83,7 @@ def main():
             shutil.copyfile(source / name, bundle / name)
     # The portable README uses the same relative image paths as the repository.
     for resource in ('maxclient/resources/maxim_icon.png', 'docs/screenshots/chat.png',
+                     'docs/screenshots/dark-message.png', 'docs/screenshots/dark-message-qr.png',
                      'docs/screenshots/chat-menu.png', 'docs/screenshots/appearance.png'):
         dest = bundle / resource
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -100,6 +101,9 @@ def main():
             env=env, stdout=log, stderr=subprocess.STDOUT, timeout=60)
     report = (smoke / 'selftest.log').read_text(encoding='utf-8') if (smoke / 'selftest.log').exists() else ''
     if (run.returncode != 0 or 'SELFTEST OK' not in report
+            or 'Dark Message v1 file=ok' not in report
+            or 'Dark Message chat + lock + unlock=ok' not in report
+            or 'Dark Message chat QR + scanner=ok' not in report
             or 'websocket-client + offline QR=ok' not in report or 'QMediaPlayer=ok' not in report):
         raise SystemExit('Frozen offline smoke failed; evidence retained')
     after = source_manifest(source)
@@ -108,11 +112,11 @@ def main():
     archive = Path(shutil.make_archive(str(out / f'MAXIM-{version}-windows-x64'), 'zip', bundle.parent, bundle.name))
     receipt = {'version': version, 'python': sys.version, 'dependencies': versions,
         'sourceManifest': source_hashes, 'sourceUnchanged': True, 'selftestPassed': True,
-        'selftestScope': 'isolated empty data; login UI, WebSocket import, offline QR, QtMultimedia',
+        'selftestScope': 'isolated empty data; login UI, WebSocket import, offline QR, QtMultimedia, Dark Message file, chat, lock and unlock',
         'realLoginTested': False, 'networkGuard': 'Python audit hook; no native-network verification claim',
         'binarySigned': False, 'licenseReviewRequired': True, 'byteReproducibilityClaimed': False,
         'webEngineBundled': False, 'miniappsAvailableInExecutable': False,
-        'optionalCryptoExcluded': ['cryptography', 'OpenSSL', 'cffi', '_cffi_backend'],
+        'optionalCryptoExcluded': ['OpenSSL'],
         'optionalDotNetExcluded': ['clr', 'pythonnet', 'clr_loader'],
         'exeSha256': sha(bundle / 'MAXIM.exe'), 'zipSha256': sha(archive), 'zipBytes': archive.stat().st_size,
         'buildLogSha256': sha(out / 'build.log'), 'selftestLogSha256': sha(smoke / 'selftest.log')}

@@ -14,6 +14,7 @@ from .core.instance_lock import AlreadyRunning, DataDirectoryLock, InstanceLockE
 from .core.service import MaxService
 from .ui.assets import app_icon, logo_pixmap
 from .ui.async_runner import run_async
+from .ui.dark_session_lock import DarkSessionLock, close_dark_dialogs
 from .ui.login_window import LoginWindow
 from .ui.main_window import MainWindow
 from .ui.theme import build_stylesheet
@@ -102,6 +103,7 @@ class MaxApp:
 
         self._login: Optional[LoginWindow] = None
         self._main: Optional[MainWindow] = None
+        self._session_lock: Optional[DarkSessionLock] = None
         self._splash: Optional[_Splash] = None
         self._prefer_qr = '--qr' in sys.argv
         self.app.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
@@ -171,18 +173,45 @@ class MaxApp:
             self._login = None
 
     def _show_main(self) -> None:
+        self._stop_session_lock()
         self._main = MainWindow(self.service, self.settings)
         self._main.theme_changed.connect(self.apply_theme)
         self._main.logged_out.connect(self._on_logged_out)
         self._main.show()
+        self._session_lock = DarkSessionLock(self.app, self._main, self._lock_dark_chats)
+        if self.app.platformName() == 'windows' and not self._session_lock.active:
+            self.service.log('Dark Message: Windows session notifications unavailable')
+
+    def _lock_dark_chats(self) -> None:
+        from shiboken6 import isValid
+        main = self._main
+        if main is None or not isValid(main):
+            self.service.dark_chats.lock_all()
+            return
+        try:
+            main.chat_view.dark_bar.lock_all()
+        except Exception:
+            self.service.dark_chats.lock_all()
+            self.service.log('Dark Message: failed to refresh locked chat')
+        finally:
+            close_dark_dialogs(main)
+
+    def _stop_session_lock(self) -> None:
+        if self._session_lock is not None:
+            self._session_lock.close()
+            self._session_lock = None
 
     def _on_logged_out(self) -> None:
+        self._stop_session_lock()
         if self._main:
+            self._main.logged_out.disconnect(self._on_logged_out)
+            close_dark_dialogs(self._main)
             self._main.close()
             self._main = None
         self._show_login()
 
     def _cleanup(self) -> None:
+        self._stop_session_lock()
         try:
             self.service.shutdown()
         except Exception:
@@ -213,6 +242,38 @@ def _selftest() -> int:
         if qr_pixmap('MAXIM offline self-test').isNull():
             raise RuntimeError('QR renderer unavailable')
         lines.append('websocket-client + offline QR=ok')
+        from .core.dark_message import encrypt_document, decrypt_document
+        sample = ('Проверка.txt', b'MAXIM offline test')
+        phrase = os.urandom(16).hex()
+        if decrypt_document(encrypt_document(*sample, phrase), phrase) != sample:
+            raise RuntimeError('Dark Message offline test failed')
+        lines.append('Dark Message v1 file=ok')
+        from .core.dark_chats import DarkChats
+        from .core.dark_message import encrypt_text, decrypt_text
+        from .ui.dark_chat_settings import DarkChatSettingsDialog
+        chats = DarkChats()
+        state = chats.enable(101, -4, phrase)
+        with chats.sending(101, -4, state.revision):
+            packet = encrypt_text('MAXIM', chats.phrase(101, -4, state.revision))
+        chats.lock_all()
+        if chats.snapshot(101, -4).unlocked or chats.snapshot(102, -4).enabled:
+            raise RuntimeError('Dark Message scope test failed')
+        state = chats.unlock(101, -4, phrase)
+        if decrypt_text(packet, chats.phrase(101, -4, state.revision)) != 'MAXIM':
+            raise RuntimeError('Dark Message chat test failed')
+        panel = DarkChatSettingsDialog(win, chats, 101, -4, 'Demo', True, lambda: True)
+        panel.reject()
+        lines.append('Dark Message chat + lock + unlock=ok')
+        from .core.dark_chat_qr import encode_chat_qr, decode_chat_qr, generate_pin
+        from .ui.dark_qr_scanner import read_chat_qr_image
+        from .ui.dark_qr_exchange import safe_title
+        pin = generate_pin()
+        label = safe_title('Тест QR')
+        code = encode_chat_qr(label, phrase, pin)
+        recovered = read_chat_qr_image(qr_pixmap(code).toImage())
+        if recovered != code or decode_chat_qr(recovered, pin) != (label, phrase):
+            raise RuntimeError('Dark Message chat QR roundtrip failed')
+        lines.append('Dark Message chat QR + scanner=ok')
         from .ui.media import MULTIMEDIA_AVAILABLE
 
         lines.append(f"multimedia={MULTIMEDIA_AVAILABLE}")

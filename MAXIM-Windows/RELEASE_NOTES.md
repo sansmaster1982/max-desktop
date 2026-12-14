@@ -1,4 +1,26 @@
-# MAXIM 1.2.0 для Windows x64
+# MAXIM 1.3.0 Beta 1 для Windows x64
+
+**[Скачать MAXIM 1.3.0 Beta 1 для Windows x64](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.1/MAXIM-1.3.0-beta.1-windows-x64.zip)**
+
+[Исходники Python](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.1/MAXIM-1.3.0-beta.1-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.1/SHA256SUMS.txt) · [Страница беты](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.3.0-beta.1) · [Стабильная 1.2.0](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.2.0)
+
+## Что нового
+
+- В каждом личном чате и группе можно включить Dark Message со своим паролем. Новые сообщения и файлы шифруются на компьютере. Имена файлов тоже скрыты.
+- Пароль можно перенести между телефоном и ПК по QR с шестизначным PIN. Поддерживаются камера и изображения PNG или JPEG.
+- Защищённый черновик отделён от обычного. После Esc курсор больше не переходит из защищённого чата в общий поиск. Если при выборе вложения сменился чат или режим, MAXIM отменит отправку.
+
+## Что проверить
+
+Для теста отправьте короткое сообщение и небольшой файл между двумя своими устройствами. Проверьте, что после перезапуска чат закрыт до разблокировки. Сохраните пароль отдельно. Не прикладывайте его, QR-код или переписку к отчётам об ошибках.
+
+## Что дальше
+
+Сначала обычные аудиозвонки с MAX, затем видеосвязь. После этого оценим возможность сквозного шифрования вызовов. В этой бете звонков пока нет.
+
+[Инструкция](https://github.com/sansmaster1982/max-desktop/blob/v1.3.0-beta.1/README.md) · [Дорожная карта](https://github.com/sansmaster1982/max-desktop/blob/v1.3.0-beta.1/ROADMAP.md) · [Сообщить об ошибке](https://github.com/sansmaster1982/max-desktop/issues)
+
+## MAXIM 1.2.0 для Windows x64
 
 14 декабря 2026 года. В 1.2.0 вошли исправления из RC 3 по RC 9. По сравнению с RC 9 изменились номер версии, документация и состав архива Windows. Иллюстрации из README теперь можно посмотреть и без интернета.
 

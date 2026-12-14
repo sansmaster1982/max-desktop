@@ -4,6 +4,6 @@
 Слой protocol/ не зависит от GUI и тестируется отдельно.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0-beta.1"
 __app_name__ = "MAXIM"
 __app_id__ = f"{__app_name__}.Desktop"

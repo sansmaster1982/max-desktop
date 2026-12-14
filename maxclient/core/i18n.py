@@ -64,6 +64,114 @@ _OWN = {
     'Найти в загруженных сообщениях': ('Find in loaded messages', 'Buscar en los mensajes cargados', 'Buscar nas mensagens carregadas', 'Rechercher dans les messages chargés', 'Yuklangan xabarlardan topish', 'Знайсці ў загружаных паведамленнях'),
     'Отменить ответ': ('Cancel reply', 'Cancelar respuesta', 'Cancelar resposta', 'Annuler la réponse', 'Javobni bekor qilish', 'Скасаваць адказ'),
     'Выберите файл': ('Choose a file', 'Elige un archivo', 'Escolha um arquivo', 'Choisir un fichier', 'Faylni tanlang', 'Выберыце файл'),
+    'Зашифровать и отправить файл…': (
+        'Encrypt and send a file…', 'Cifrar y enviar un archivo…', 'Criptografar e enviar um arquivo…',
+        'Chiffrer et envoyer un fichier…', 'Faylni shifrlash va yuborish…', 'Зашыфраваць і адправіць файл…'),
+    'Расшифровать файл .darkm…': (
+        'Decrypt a .darkm file…', 'Descifrar un archivo .darkm…', 'Descriptografar um arquivo .darkm…',
+        'Déchiffrer un fichier .darkm…', '.darkm faylining shifrini ochish…', 'Расшыфраваць файл .darkm…'),
+    'Расшифровать': (
+        'Decrypt', 'Descifrar', 'Descriptografar', 'Déchiffrer', 'Shifrni ochish', 'Расшыфраваць'),
+    'Парольная фраза': (
+        'Passphrase', 'Frase de contraseña', 'Frase secreta', 'Phrase de passe', 'Parol iborasi', 'Фраза-пароль'),
+    'Повторите парольную фразу': (
+        'Repeat the passphrase', 'Repite la frase de contraseña', 'Repita a frase secreta',
+        'Répétez la phrase de passe', 'Parol iborasini takrorlang', 'Паўтарыце фразу-пароль'),
+    'Фразы не совпадают.': (
+        'The passphrases don’t match.', 'Las frases de contraseña no coinciden.', 'As frases secretas não coincidem.',
+        'Les phrases de passe ne correspondent pas.', 'Parol iboralari mos kelmaydi.', 'Фразы-паролі не супадаюць.'),
+    'Зашифровать и отправить': (
+        'Encrypt and send', 'Cifrar y enviar', 'Criptografar e enviar',
+        'Chiffrer et envoyer', 'Shifrlash va yuborish', 'Зашыфраваць і адправіць'),
+    'Получатель увидит файл .darkm без подписи. Имя и содержимое будут зашифрованы. Передайте фразу отдельно.': (
+        'The recipient will see a .darkm file without a caption. The file name and contents will be encrypted. Share the passphrase separately.',
+        'El destinatario verá un archivo .darkm sin descripción. El nombre y el contenido del archivo se cifrarán. Comparte la frase de contraseña por separado.',
+        'O destinatário verá um arquivo .darkm sem legenda. O nome e o conteúdo do arquivo serão criptografados. Compartilhe a frase secreta separadamente.',
+        'Le destinataire verra un fichier .darkm sans légende. Le nom et le contenu du fichier seront chiffrés. Communiquez la phrase de passe séparément.',
+        'Qabul qiluvchi izohsiz .darkm faylini ko‘radi. Fayl nomi va mazmuni shifrlanadi. Parol iborasini alohida yuboring.',
+        'Атрымальнік убачыць файл .darkm без подпісу. Назва і змесціва файла будуць зашыфраваныя. Перадайце фразу-пароль асобна.'),
+    'Укажите ту же фразу, что и в Dark Message. Файл сохранится без шифрования в выбранной папке.': (
+        'Enter the same passphrase you used in Dark Message. The file will be saved unencrypted in the selected folder.',
+        'Introduce la misma frase de contraseña que usaste en Dark Message. El archivo se guardará sin cifrar en la carpeta seleccionada.',
+        'Digite a mesma frase secreta que usou no Dark Message. O arquivo será salvo sem criptografia na pasta selecionada.',
+        'Saisissez la même phrase de passe que dans Dark Message. Le fichier sera enregistré sans chiffrement dans le dossier choisi.',
+        'Dark Message ilovasida ishlatgan parol iborangizni kiriting. Fayl tanlangan jildga shifrlanmagan holda saqlanadi.',
+        'Увядзіце тую ж фразу-пароль, што і ў Dark Message. Файл захаваецца без шыфравання ў выбранай папцы.'),
+    'Не удалось расшифровать файл. Проверьте фразу и целостность файла.': (
+        'Could not decrypt the file. Check the passphrase and make sure the file is intact.',
+        'No se pudo descifrar el archivo. Comprueba la frase de contraseña y la integridad del archivo.',
+        'Não foi possível descriptografar o arquivo. Verifique a frase secreta e a integridade do arquivo.',
+        'Impossible de déchiffrer le fichier. Vérifiez la phrase de passe et l’intégrité du fichier.',
+        'Fayl shifrini ochib bo‘lmadi. Parol iborasini va fayl butunligini tekshiring.',
+        'Не ўдалося расшыфраваць файл. Праверце фразу-пароль і цэласнасць файла.'),
+    'Не удалось зашифровать файл. Проверьте доступ к нему и размер до 64 МБ.': (
+        'Could not encrypt the file. Make sure you can access it and that it’s no larger than 64 MB.',
+        'No se pudo cifrar el archivo. Comprueba que tengas acceso a él y que no supere los 64 MB.',
+        'Não foi possível criptografar o arquivo. Verifique se você tem acesso a ele e se o tamanho não excede 64 MB.',
+        'Impossible de chiffrer le fichier. Vérifiez que vous y avez accès et que sa taille ne dépasse pas 64 Mo.',
+        'Faylni shifrlab bo‘lmadi. Faylga kirish huquqingiz borligini va fayl hajmi 64 MB dan oshmasligini tekshiring.',
+        'Не ўдалося зашыфраваць файл. Праверце, ці маеце вы доступ да файла і ці не перавышае яго памер 64 МБ.'),
+    'Выберите другой путь, чтобы сохранить исходный файл .darkm.': (
+        'Choose a different path to keep the original .darkm file.',
+        'Elige otra ruta para conservar el archivo .darkm original.',
+        'Escolha outro caminho para preservar o arquivo .darkm original.',
+        'Choisissez un autre chemin pour conserver le fichier .darkm d’origine.',
+        'Asl .darkm faylini saqlab qolish uchun boshqa yo‘lni tanlang.',
+        'Выберыце іншы шлях, каб захаваць зыходны файл .darkm.'),
+    'Не удалось сохранить файл.': (
+        'Could not save the file.', 'No se pudo guardar el archivo.', 'Não foi possível salvar o arquivo.',
+        'Impossible d’enregistrer le fichier.', 'Faylni saqlab bo‘lmadi.', 'Не ўдалося захаваць файл.'),
+    'Файл сохранён.': (
+        'File saved.', 'Archivo guardado.', 'Arquivo salvo.', 'Fichier enregistré.', 'Fayl saqlandi.', 'Файл захаваны.'),
+    'Расшифровка…': (
+        'Decrypting…', 'Descifrando…', 'Descriptografando…', 'Déchiffrement…', 'Shifr ochilmoqda…', 'Расшыфраванне…'),
+    'Шифрование…': (
+        'Encrypting…', 'Cifrando…', 'Criptografando…', 'Chiffrement…', 'Shifrlanmoqda…', 'Шыфраванне…'),
+    'Зашифрованное сообщение…': (
+        'Encrypted message…', 'Mensaje cifrado…', 'Mensagem criptografada…',
+        'Message chiffré…', 'Shifrlangan xabar…', 'Зашыфраванае паведамленне…'),
+    'Расшифровать сообщение': (
+        'Decrypt message', 'Descifrar mensaje', 'Descriptografar mensagem',
+        'Déchiffrer le message', 'Xabar shifrini ochish', 'Расшыфраваць паведамленне'),
+    'Текст сообщения': (
+        'Message text', 'Texto del mensaje', 'Texto da mensagem', 'Texte du message', 'Xabar matni', 'Тэкст паведамлення'),
+    'Передайте фразу отдельно. Расшифровать текст можно в Dark Message или MAXIM.': (
+        'Share the passphrase separately. You can decrypt the text in Dark Message or MAXIM.',
+        'Comparte la frase de contraseña por separado. Puedes descifrar el texto en Dark Message o MAXIM.',
+        'Compartilhe a frase secreta separadamente. Você pode descriptografar o texto no Dark Message ou no MAXIM.',
+        'Communiquez la phrase de passe séparément. Vous pouvez déchiffrer le texte dans Dark Message ou MAXIM.',
+        'Parol iborasini alohida yuboring. Matn shifrini Dark Message yoki MAXIM ilovasida ochish mumkin.',
+        'Перадайце фразу-пароль асобна. Тэкст можна расшыфраваць у Dark Message або MAXIM.'),
+    'Не удалось расшифровать сообщение. Проверьте фразу и текст.': (
+        'Could not decrypt the message. Check the passphrase and the message text.',
+        'No se pudo descifrar el mensaje. Comprueba la frase de contraseña y el texto.',
+        'Não foi possível descriptografar a mensagem. Verifique a frase secreta e o texto.',
+        'Impossible de déchiffrer le message. Vérifiez la phrase de passe et le texte.',
+        'Xabar shifrini ochib bo‘lmadi. Parol iborasini va matnni tekshiring.',
+        'Не ўдалося расшыфраваць паведамленне. Праверце фразу-пароль і тэкст.'),
+    'Не удалось зашифровать сообщение. Длинный текст можно отправить файлом.': (
+        'Could not encrypt the message. You can send long text as a file.',
+        'No se pudo cifrar el mensaje. Puedes enviar un texto largo como archivo.',
+        'Não foi possível criptografar a mensagem. Você pode enviar um texto longo como arquivo.',
+        'Impossible de chiffrer le message. Vous pouvez envoyer un texte long sous forme de fichier.',
+        'Xabarni shifrlab bo‘lmadi. Uzun matnni fayl sifatida yuborish mumkin.',
+        'Не ўдалося зашыфраваць паведамленне. Доўгі тэкст можна адправіць файлам.'),
+    'Сохранить расшифрованный файл': (
+        'Save decrypted file', 'Guardar archivo descifrado', 'Salvar arquivo descriptografado',
+        'Enregistrer le fichier déchiffré', 'Shifri ochilgan faylni saqlash', 'Захаваць расшыфраваны файл'),
+    'Получатель': (
+        'Recipient', 'Destinatario', 'Destinatário', 'Destinataire', 'Qabul qiluvchi', 'Атрымальнік'),
+    'Не удалось открыть файл. Проверьте доступ и размер.': (
+        'Could not open the file. Check the access permissions and file size.',
+        'No se pudo abrir el archivo. Comprueba los permisos de acceso y el tamaño del archivo.',
+        'Não foi possível abrir o arquivo. Verifique as permissões de acesso e o tamanho do arquivo.',
+        'Impossible d’ouvrir le fichier. Vérifiez les droits d’accès et la taille du fichier.',
+        'Faylni ochib bo‘lmadi. Kirish huquqini va fayl hajmini tekshiring.',
+        'Не ўдалося адкрыць файл. Праверце правы доступу і памер файла.'),
+    'Используйте длинную уникальную фразу.': (
+        'Use a long, unique passphrase.', 'Usa una frase de contraseña larga y única.',
+        'Use uma frase secreta longa e exclusiva.', 'Utilisez une phrase de passe longue et unique.',
+        'Uzun va noyob parol iborasidan foydalaning.', 'Выкарыстоўвайце доўгую ўнікальную фразу-пароль.'),
     'Изображения': ('Images', 'Imágenes', 'Imagens', 'Images', 'Rasmlar', 'Відарысы'),
     'Прикрепить фото, видео или файл': ('Attach a photo, video or file', 'Adjuntar una foto, un vídeo o un archivo', 'Anexar foto, vídeo ou arquivo', 'Joindre une photo, une vidéo ou un fichier', 'Rasm, video yoki fayl biriktirish', 'Далучыць фота, відэа або файл'),
     'Остановить и отправить': ('Stop and send', 'Detener y enviar', 'Parar e enviar', 'Arrêter et envoyer', 'To‘xtatish va yuborish', 'Спыніць і адправіць'),

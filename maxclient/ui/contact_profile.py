@@ -435,9 +435,6 @@ class ContactProfileMixin:
                 self._conversation_pages.setCurrentWidget(self.chat_view)
 
     def _clear_previous_contact_chat(self):
-        # Keep the draft before invalidating pending history/read receipt callbacks.
-        if self.chat_view.chat is not None:
-            self.chat_view._drafts[self.chat_view.chat.id] = self.chat_view.input.toPlainText()
         self._current_chat_id = None
         self.chat_view.show_placeholder()
 

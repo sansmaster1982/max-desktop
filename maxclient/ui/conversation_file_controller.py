@@ -33,6 +33,8 @@ class ConversationFileController(QObject):
         self.state_changed.connect(self.dialog.set_status)
         self.dialog.cancel_requested.connect(self.cancel)
         self.dialog.message_requested.connect(self._message)
+        if self.dialog.decrypt_button is not None:
+            self.dialog.decrypt_requested.connect(self._decrypt)
         self.dialog.destroyed.connect(self._dialog_destroyed)
         self.destroyed.connect(lambda: self._cancel.set())
 
@@ -179,3 +181,21 @@ class ConversationFileController(QObject):
     def _message(self, descriptor):
         if isValid(self) and descriptor is self.descriptor:
             self.message_requested.emit(descriptor)
+
+    def _decrypt(self):
+        if (isValid(self.dialog) and self.dialog.decrypt_button is not None
+                and self.dialog.decrypt_button.isVisible() and not self._active):
+            from .dark_message_dialog import read_file
+            from ..core.dark_chats import DarkChats
+            store = getattr(self.service, 'dark_chats', None)
+            owner = getattr(getattr(self.descriptor, 'context', None), 'owner_id', None)
+            if isinstance(store, DarkChats) and owner and type(self.descriptor.chat_id) is int:
+                identity = (owner, self.descriptor.chat_id)
+                state = store.snapshot(*identity)
+                if state.unlocked:
+                    def current():
+                        return isValid(self.dialog) and self.service.my_id == owner
+                    read_file(self.dialog, self._language, self.destination,
+                              chat_key=(store, identity, state.revision, current))
+                    return
+            read_file(self.dialog, self._language, self.destination)

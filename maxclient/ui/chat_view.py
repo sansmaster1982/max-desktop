@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 from dataclasses import dataclass
+from functools import partial
 import math
 import os
 from threading import Event
@@ -49,6 +50,7 @@ from ..protocol.client import (AuthenticatedSession, ConnectionState, MaxClient,
                                MaxError, MaxWriteNotStarted, MaxWriteOutcomeUnknown)
 from ..protocol.errors import MaxNotConnected, MaxTimeout
 from .async_runner import run_async
+from .dark_chat_bar import DarkChatBar
 from .theme import palette_for
 from .voice_bar import VoiceBar
 from .widgets.avatar import Avatar
@@ -337,6 +339,8 @@ class ChatView(QWidget):
             button.setIconSize(QSize(24, 24))
             button.setAccessibleName(label)
 
+        self.dark_bar = DarkChatBar(self)
+        root.addWidget(self.dark_bar)
         root.addWidget(self.input_bar)
         self.voice_bar = VoiceBar(self.settings)
         self.voice_bar.cancel_requested.connect(self._cancel_voice)
@@ -384,6 +388,10 @@ class ChatView(QWidget):
 
     def _set_composer_visible(self, visible: bool) -> None:
         active = self._voice_target is not None
+        if visible:
+            self.dark_bar.refresh()
+        else:
+            self.dark_bar.hide()
         self.input_bar.setVisible(visible and not active)
         self.voice_bar.setVisible(visible and active)
         self.header.setVisible(visible)
@@ -396,8 +404,8 @@ class ChatView(QWidget):
 
     def show_placeholder(self) -> None:
         self._cancel_voice()
-        if self.chat is not None:
-            self._drafts[self.chat.id] = self.input.toPlainText()
+        self.dark_bar.save_draft()
+        self.input.setPlainText('')
         self.latest_button.hide()
         self._cancel_change_scroll()
         self._history_request_session = None
@@ -410,6 +418,7 @@ class ChatView(QWidget):
         self._spotlight_id = None
         self.chat = None
         self._metadata_owner = None
+        self.dark_bar.bind()
         self._clear_all()
         hint = QLabel("Выберите чат, чтобы начать переписку")
         hint.setObjectName("EmptyHint")
@@ -422,6 +431,8 @@ class ChatView(QWidget):
     def eventFilter(self, watched, event):  # noqa: N802
         if not isValid(self):
             return False
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Resize) and hasattr(self, 'dark_bar'):
+            self.dark_bar.schedule()
         if event.type() == QEvent.Type.ContextMenu and isinstance(watched, QLabel):
             message = getattr(watched, '_message_menu_message', None)
             if isinstance(message, Message):
@@ -459,12 +470,13 @@ class ChatView(QWidget):
         self._draft_owner = (client, owner)
         same = not changed and self.chat is not None and self.chat.id == chat.id
         if changed:
+            self.dark_bar.reset_account()
             self._drafts.clear()
             self._reply_targets.clear()
             self._text_attempts.clear()
             self._active_sends.clear()
         elif not same and self.chat is not None:
-            self._drafts[self.chat.id] = self.input.toPlainText()
+            self.dark_bar.save_draft()
         self.chat = chat
         # Metadata may follow a same-owner reconnect, but must not relabel an
         # old owner's body using the replacement account's coincident chat ID.
@@ -483,9 +495,12 @@ class ChatView(QWidget):
         self._refresh_spotlight()
         self.update_call_availability()
         if not same:
-            self.input.setPlainText(self._drafts.get(chat.id, ''))
+            self.dark_bar.bind()
             reply = self._reply_targets.get(chat.id)
-            self._set_reply_target(reply if reply is not None and self._message_survives(reply) else None)
+            self._set_reply_target(reply if not self.dark_bar.state.enabled and reply is not None
+                                   and self._message_survives(reply) else None)
+        else:
+            self.dark_bar.sync()
         self._set_composer_visible(True)
         self.h_avatar.set_chat(chat)
         self.h_title.setText(chat.display)
@@ -1048,6 +1063,8 @@ class ChatView(QWidget):
             text._message_menu_message = m
             text.installEventFilter(self)
         self._apply_spotlight(bubble, m)
+        if self.dark_bar.state.enabled:
+            self.dark_bar.decorate(bubble, m)
         return bubble
 
     def file_context_current(self, context):
@@ -1163,6 +1180,7 @@ class ChatView(QWidget):
             return
         language = self._message_action_language() if language is None else language
         self._translate_composer(language)
+        self.dark_bar.refresh()
         photos = getattr(self, '_photos', None)
         if photos is not None and isValid(photos):
             photos.retranslate(language)
@@ -1217,17 +1235,30 @@ class ChatView(QWidget):
             if not menu.isEmpty() and (msg.display_text or type(msg.id) is int and msg.id > 0):
                 menu.addSeparator()
         if msg.display_text:
-            menu.addAction(self._message_tr('Копировать текст'), lambda: self._copy_message(msg)
-                           if current() else None)
+            plain = next((getattr(r['bubble'], '_dark_plain', None) for r in self._rows if r['msg'] is msg), None)
+            if plain is not None:
+                menu.addAction('Копировать расшифрованный текст', lambda: QApplication.clipboard().setText(plain)
+                               if current() and self.dark_bar.valid() else None)
+            menu.addAction('Копировать шифртекст' if plain is not None else self._message_tr('Копировать текст'),
+                           lambda: self._copy_message(msg) if current() else None)
+            # Version 1, text type 1 starts with AQE, AQF, AQG or AQH in Base64.
+            compact = ''.join(msg.display_text.split())
+            if len(compact) >= 62 and compact.startswith(('AQE', 'AQF', 'AQG', 'AQH')):
+                from .dark_message_dialog import read_message
+                menu.addAction('Открыть другим паролем…' if self.dark_bar.state.enabled
+                               else self._message_tr('Расшифровать сообщение'), lambda:
+                               read_message(self, language, compact) if current() else None)
         if type(msg.id) is not int or msg.id <= 0:
             return menu
-        menu.addAction(self._message_tr('Ответить'), lambda: self._reply_to(msg) if current() else None)
+        protected = self.dark_bar.state.enabled
+        reply = menu.addAction(self._message_tr('Ответить'), lambda: self._reply_to(msg) if current() else None)
+        reply.setEnabled(not protected)
         write_allowed = self._message_action_current(msg, binding)
         forward = menu.addAction(self._message_tr('Переслать…'), lambda: self._forward_message(msg, binding) if current() else None)
-        forward.setEnabled(write_allowed)
+        forward.setEnabled(write_allowed and not protected)
         if msg.outgoing:
             edit = menu.addAction(self._message_tr('Изменить…'), lambda: self._edit_message(msg, binding) if current() else None)
-            edit.setEnabled(write_allowed)
+            edit.setEnabled(write_allowed and not protected)
         reactions = menu.addMenu(self._message_tr('Реакция'))
         # Keep the Python wrapper alive as long as its native parent popup.
         menu._message_submenus = [reactions]
@@ -1503,7 +1534,7 @@ class ChatView(QWidget):
 
     def has_unfinished_work(self) -> bool:
         """The active editor is authoritative, even after clearing a restored draft."""
-        if self._active_sends or self._voice_target is not None:
+        if self._active_sends or self._voice_target is not None or self.dark_bar.has_drafts():
             return True
         active = self.chat.id if self.chat is not None else None
         if active is not None and self.input.toPlainText().strip():
@@ -1545,7 +1576,7 @@ class ChatView(QWidget):
                 self._reply_targets[chat_id] = reply
 
     def _send_text(self) -> None:
-        if self.chat is None:
+        if self.chat is None or not self.dark_bar.writable():
             return
         selected = self.chat_metadata_binding()
         if selected is None:
@@ -1555,14 +1586,22 @@ class ChatView(QWidget):
         text = draft.strip()
         if not text:
             return
+        dark_options = self.dark_bar.options()
+        dark_identity = self.dark_bar.identity
+        dark_state = self.dark_bar.state
+        if dark_state.enabled and len(text.encode('utf-8')) + 46 > 3072:
+            QMessageBox.warning(self, 'Dark Message', 'Текст слишком длинный. Разделите его или отправьте файлом.')
+            return
         self.input.clear()
         chat_id = self.chat.id
-        self._drafts.pop(chat_id, None)
+        if not dark_state.enabled:
+            self._drafts.pop(chat_id, None)
         reply = self._reply_target
         self._set_reply_target(None)
         method, args = ((self.service.reply_to_message, (chat_id, reply.id, text))
                         if reply is not None else (self.service.send_text, (chat_id, text)))
         options = {'context': binding[1]} if binding is not None else {}
+        options.update(dark_options)
         hint = self._pending_text_stored
         origin = self._history_target
         stored = Event()
@@ -1582,8 +1621,12 @@ class ChatView(QWidget):
                 return
             if self._text_attempts.get(chat_id) is stored:
                 del self._text_attempts[chat_id]
-                if error is not None and message is None and not stored.is_set():
-                    self._restore_unsent_text(chat_id, draft, reply, binding)
+                if (error is not None and message is None and not stored.is_set()
+                        and (dark_identity is None or self.dark_bar.store.snapshot(*dark_identity) == dark_state)):
+                    if dark_state.enabled and self.dark_bar.identity != dark_identity:
+                        self.dark_bar.recover(dark_identity, dark_state, draft)
+                    else:
+                        self._restore_unsent_text(chat_id, draft, reply, binding)
             if self._history_context_current(binding):
                 if message is not None:
                     self._resume_after_send(chat_id, origin)
@@ -1655,29 +1698,101 @@ class ChatView(QWidget):
             QMessageBox.warning(self, self._message_tr(title), str(reason))
 
     def _attach_menu(self) -> None:
-        if self.chat is None:
+        if self.chat is None or not self.dark_bar.writable():
             return
         menu = QMenu(self)
-        menu.addAction("🖼  " + self._message_tr("Фото"), lambda: self._pick_and_send(
+        target = self._media_target()
+        state = self.dark_bar.state
+
+        def pick(kind, file_filter):
+            # The popup itself runs a nested event loop, before the file picker.
+            if (self._media_target_current(target) and self.dark_bar.state == state
+                    and self.dark_bar.valid()):
+                self._pick_and_send(kind, file_filter)
+
+        if state.enabled:
+            menu.addAction('Зашифровать и отправить файл…', lambda: pick(
+                AttachKind.FILE, self._message_tr("Все файлы") + " (*)"))
+            menu.addAction(self._message_tr('Расшифровать файл .darkm…'), self._read_dark_file)
+            menu.exec(self.attach_btn.mapToGlobal(self.attach_btn.rect().topRight()))
+            if isValid(menu):
+                menu.deleteLater()
+            return
+        menu.addAction("🖼  " + self._message_tr("Фото"), lambda: pick(
             AttachKind.PHOTO, self._message_tr("Изображения") + " (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"))
-        menu.addAction("🎬  " + self._message_tr("Видео"), lambda: self._pick_and_send(
+        menu.addAction("🎬  " + self._message_tr("Видео"), lambda: pick(
             AttachKind.VIDEO, self._message_tr("Видео") + " (*.mp4 *.mov *.mkv *.avi *.webm)"))
-        menu.addAction("📎  " + self._message_tr("Файл"), lambda: self._pick_and_send(
+        menu.addAction("📎  " + self._message_tr("Файл"), lambda: pick(
             AttachKind.FILE, self._message_tr("Все файлы") + " (*.*)"))
+        binding = self.chat_metadata_binding()
+        menu.addSeparator()
+        dark = menu.addMenu("Dark Message")
+        for file_mode, title in ((True, 'Зашифровать и отправить файл…'), (False, 'Зашифрованное сообщение…')):
+            action = dark.addAction(self._message_tr(title))
+            action.setEnabled(binding is not None and binding[2] is not None)
+            action.triggered.connect(lambda checked=False, file=file_mode: self._send_dark(binding, file))
+        dark.addSeparator()
+        dark.addAction(self._message_tr('Расшифровать файл .darkm…'), self._read_dark_file)
         menu.exec(self.attach_btn.mapToGlobal(self.attach_btn.rect().topRight()))
+        if isValid(menu):
+            menu.deleteLater()
+
+    def _read_dark_file(self):
+        from .dark_message_dialog import read_file
+        read_file(self, self._message_action_language(), chat_key=self.dark_bar.read_key())
+
+    def _send_dark(self, binding, file_mode, path=None):
+        from ..core.dark_files import send_envelope
+        from .dark_message_dialog import compose
+
+        if not self.chat_metadata_binding_current(binding) or binding[2] is None:
+            return
+        recipient = self.chat.display
+        if file_mode and not path:
+            path, _ = QFileDialog.getOpenFileName(self, self._message_tr('Выберите файл'),
+                                                  '', self._message_tr('Все файлы (*)'))
+            if not path or not self.chat_metadata_binding_current(binding):
+                return
+        packet = compose(self, self._message_action_language(), recipient, path)
+        if packet is None or not isValid(self):
+            return
+        # Never read a plaintext caption or reply from the ordinary composer.
+        # The picker, prompt and encryption all ran before this session check.
+        if not self.chat_metadata_binding_current(binding):
+            QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
+            return
+        method = partial(send_envelope, self.service) if file_mode else self.service.send_text
+        self._send_media_async(method, binding[0], packet, _binding=binding[2])
 
     def _pick_and_send(self, kind: AttachKind, file_filter: str) -> None:
-        if self.chat is None:
+        if self.chat is None or not self.dark_bar.writable():
             return
+        state = self.dark_bar.state
         target = self._media_target()
         path, _ = QFileDialog.getOpenFileName(self, self._message_tr("Выберите файл"), "", file_filter)
-        if not path or not self._media_target_current(target):
+        if (not path or not self._media_target_current(target) or state != self.dark_bar.state
+                or not self.dark_bar.writable()):
+            return
+        if state.enabled:
+            from ..core.file_download_transport import capture_target
+            try:
+                source = capture_target(path)
+            except (ValueError, OSError):
+                QMessageBox.warning(self, 'Dark Message', 'Не удалось открыть выбранный файл.')
+                return
+            self._send_media_async(self.service.send_media, target[0], path, AttachKind.FILE,
+                                   text='', dark_source=source, **self.dark_bar.options())
+            return
+        if path.casefold().endswith('.darkm'):
+            # Even an encrypted document can expose the sender's filename.
+            # Picker filters are advisory, including the photo and video filters.
+            self._send_dark(self.chat_metadata_binding(), True, path)
             return
         draft = self.input.toPlainText()
         self.input.clear()
         self._drafts.pop(target[0], None)
         self._send_media_async(self.service.send_media, target[0], path, kind,
-                               caption_draft=draft, text=draft.strip())
+                               caption_draft=draft, text=draft.strip(), **self.dark_bar.options())
 
     def _media_target(self):
         return self.chat.id, self._history_generation, self._capture_history_context()
@@ -1690,11 +1805,11 @@ class ChatView(QWidget):
             QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
         return False
 
-    def _send_media_async(self, method, chat_id: int, *args, caption_draft='', **options) -> None:
+    def _send_media_async(self, method, chat_id: int, *args, caption_draft='', _binding=None, **options) -> None:
         """Queue a media send. An upload runs for minutes, so the stored pending row is
         shown as soon as the worker has written it, and the answer may find this view
         closed or another account signed in."""
-        binding = self._capture_history_context()
+        binding = _binding if _binding is not None else self._capture_history_context()
         owner = getattr(self.service, 'my_id', None)
         hint = self._pending_text_stored
         if binding is not None:
@@ -1747,7 +1862,7 @@ class ChatView(QWidget):
     # ───────────────────────── voice ─────────────────────────
 
     def _toggle_voice(self) -> None:
-        if self.chat is None or self._voice_target is not None:
+        if self.chat is None or self._voice_target is not None or self.dark_bar.state.enabled:
             return
         try:
             from .media import MULTIMEDIA_AVAILABLE, VoiceRecorder
@@ -1799,7 +1914,7 @@ class ChatView(QWidget):
         self._reset_voice()
         if self.chat is None or not path:
             return
-        self._send_media_async(self.service.send_voice, self.chat.id, path, duration_ms)
+        self._send_media_async(self.service.send_voice, self.chat.id, path, duration_ms, **self.dark_bar.options())
 
     def _on_voice_cancelled(self) -> None:
         if self.sender() is not None and self.sender() is not self._recorder:

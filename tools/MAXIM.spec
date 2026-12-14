@@ -14,7 +14,7 @@ a = Analysis([str(root / 'run.py')], pathex=[str(root)], binaries=[], datas=data
              runtime_hooks=[str(tools / 'runtime_selftest_guard.py')],
              excludes=['tkinter', 'pytest', 'IPython', 'matplotlib', 'numpy', 'scipy',
                        'PyQt5', 'PyQt6', 'PySide2',
-                       'cryptography', 'OpenSSL', 'cffi', '_cffi_backend',
+                       'OpenSSL',
                        'clr', 'pythonnet', 'clr_loader',
                        'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
                        'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',

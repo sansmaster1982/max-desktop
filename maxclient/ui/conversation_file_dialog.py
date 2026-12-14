@@ -80,6 +80,7 @@ class FileDownloadDialog(QDialog):
     on receiver destruction. A controller must not retain widget-calling lambdas.
     """
     cancel_requested = Signal()
+    decrypt_requested = Signal()
     message_requested = Signal(object)  # exact original descriptor
 
     def __init__(self, descriptor, parent=None, *, theme='light', language='ru'):
@@ -133,6 +134,13 @@ class FileDownloadDialog(QDialog):
         self.message_button.clicked.connect(self._message)
         buttons.addWidget(self.message_button)
         buttons.addStretch(1)
+        self.decrypt_button = None
+        if filename.casefold().endswith('.darkm'):
+            self.decrypt_button = QPushButton()
+            self.decrypt_button.setAutoDefault(False)
+            self.decrypt_button.clicked.connect(self.decrypt_requested)
+            self.decrypt_button.hide()
+            buttons.addWidget(self.decrypt_button)
         self.cancel_button = QPushButton('Отменить')
         self.cancel_button.setAutoDefault(False)
         self.cancel_button.clicked.connect(self._cancel_or_close)
@@ -152,6 +160,8 @@ class FileDownloadDialog(QDialog):
                                 or tr('Размер не передан', self._language))
         self.progress_bar.setAccessibleName(tr('Прогресс скачивания файла', self._language))
         self.message_button.setText(tr('К сообщению', self._language))
+        if self.decrypt_button is not None:
+            self.decrypt_button.setText(tr('Расшифровать', self._language))
         self.cancel_button.setText(tr('Закрыть' if self._state in _TERMINAL else 'Отменить', self._language))
         self._render_status()
         self._render_progress_text()
@@ -225,6 +235,8 @@ class FileDownloadDialog(QDialog):
             self.progress_bar.setRange(0, 1000)
             if state == 'done':
                 self.progress_bar.setValue(1000)
+                if self.decrypt_button is not None:
+                    self.decrypt_button.show()
             elif self._total is None:
                 self.progress_bar.setValue(0)
             self._cancel_pending = False

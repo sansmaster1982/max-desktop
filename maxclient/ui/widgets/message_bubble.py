@@ -402,6 +402,8 @@ class MessageBubble(QWidget):
 
     def _footer_text(self) -> str:
         t = fmt_time_hm(self.msg.time_ms)
+        if getattr(self, '_dark_status', ''):
+            t = self._dark_status + '  ·  ' + t
         if self.msg.outgoing:
             status = '✓✓' if self._peer_read and self.msg.status == 'sent' else _STATUS.get(self.msg.status, '')
             return f"{t}  {status}"

@@ -1830,11 +1830,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         if view.chat is None or view.chat.id != context.chat_id:
             return  # A menu for a different row must not close the active chat.
         view.read_receipts.timer.stop()
-        view._drafts[view.chat.id] = view.input.toPlainText()
         if self._info_context is None or self._info_context.chat_id == context.chat_id:
             self._close_conversation_info()
         view.show_placeholder()
-        view.input.clear()
         self._current_chat_id = None
         self.chat_list.setCurrentItem(None)
         self.chat_list.clearSelection()
@@ -2838,16 +2836,16 @@ class MainWindow(ContactProfileMixin, QMainWindow):
                 or self.chat_view.chat is None):
             return
         view = self.chat_view
-        view._drafts[view.chat.id] = view.input.toPlainText()
-        # Reply targets already live in the per-chat map. The placeholder
-        # invalidates history/file scopes without clearing either draft map.
+        protected = view.dark_bar.state.enabled
+        # show_placeholder saves to the appropriate draft store before clearing.
         self._close_conversation_info()
         view.show_placeholder()
-        view.input.clear()
         self._current_chat_id = None
         self.chat_list.setCurrentItem(None)
         self.chat_list.clearSelection()
-        self.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        # Do not direct continued typing into the remote search after Escape.
+        focus = self.chat_list if protected else self.search
+        focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _open_call(self, chat, is_video=False):
         if not web_features_available():

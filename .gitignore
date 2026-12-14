@@ -39,3 +39,12 @@ coverage.xml
 research/
 captures/
 outputs/
+
+# Local MAXIM profiles
+max_auth_token.txt
+session.json
+device_id.txt
+device_profile.json
+dark_chats.json
+settings.json
+*.db-shm
