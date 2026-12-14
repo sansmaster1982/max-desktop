@@ -7,7 +7,8 @@ from PySide6.QtWidgets import (QAbstractButton, QDialog, QHBoxLayout, QLabel,
 from shiboken6 import isValid
 
 from ..core.i18n import tr
-from ..core.models import Message
+from ..core.models import Chat, Message
+from ..core.conversation_info_service import _finite
 from ..core.conversation_preview_service import ConversationPreviewResult
 from .async_runner import run_async
 from .chat_view import _DayDivider, _day_key, _sync_reply_previews, _visible_history_rows
@@ -48,6 +49,8 @@ class ChatPreviewDialog(QDialog):
         self._revoked = False
         self._request = None
         self._bubbles = []
+        self._peer_read_ids = frozenset()
+        self._peer_mark = 0
         self.setWindowTitle(tr('Предпросмотр', settings.ui_language))
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.resize(560, 700)
@@ -156,6 +159,7 @@ class ChatPreviewDialog(QDialog):
                 return
             if self._current():
                 self.title.setText(result.title)
+                self._peer_read_ids = result.peer_read_ids
                 self._render(rows)
 
         run_async(work, on_done=finished, on_error=lambda _error: finished())
@@ -163,6 +167,20 @@ class ChatPreviewDialog(QDialog):
     def refresh_dates(self):
         for divider in self.container.findChildren(_DayDivider):
             divider.refresh_date()
+
+    def refresh_peer_receipts(self, chat):
+        """Use the existing chat list update without fetching or reading history."""
+        if (not self._current() or not self.isVisible() or not isinstance(chat, Chat)
+                or chat.id != self.context.chat_id or chat.chat_type != 'DIALOG'
+                or chat.is_group or chat.is_channel or type(chat.peer_user_id) is not int
+                or chat.peer_user_id != self.context.peer_id or not _finite(chat.peer_read_mark)
+                or chat.peer_read_mark <= self._peer_mark):
+            return
+        # A push can arrive before the history callback. Only keep the timestamp.
+        self._peer_mark = chat.peer_read_mark
+        for bubble in self._bubbles:
+            if chat.read_by_peer(bubble.msg, self.context.owner_id):
+                bubble.set_peer_read(True)
 
     def refresh_deletions(self, event):
         if (not self._bubbles or not self._current() or event.chat_id != self.context.chat_id
@@ -193,6 +211,8 @@ class ChatPreviewDialog(QDialog):
         self.notice.setVisible(not messages)
         self.notice.setText(tr('Сообщений пока нет', self.settings.ui_language))
         palette = palette_for(self.settings.theme)
+        receipt = (Chat(id=self.context.chat_id, chat_type='DIALOG', peer_user_id=self.context.peer_id,
+                        peer_read_mark=self._peer_mark) if self._peer_mark else None)
         previous_day = None
         for message in messages:
             day = _day_key(message.time_ms)
@@ -204,6 +224,9 @@ class ChatPreviewDialog(QDialog):
             bubble = MessageBubble(message, self.settings.accent, palette,
                                    font_scale=self.settings.chat_font_scale,
                                    chat_preset=self.settings.chat_theme, language=self.settings.ui_language)
+            if message.outgoing and (message.id in self._peer_read_ids
+                    or receipt is not None and receipt.read_by_peer(message, self.context.owner_id)):
+                bubble.set_peer_read(True)
             _passive_bubble(bubble)
             self._bubbles.append(bubble)
             self.messages.insertWidget(self.messages.count() - 1, bubble)
@@ -220,6 +243,8 @@ class ChatPreviewDialog(QDialog):
         self._revoked = True
         self._request = None
         self._scope_timer.stop()
+        self._peer_mark = 0
+        self._peer_read_ids = frozenset()
         # Detached messages are not retained by a closed dialog or callback.
         self._bubbles.clear()
         while self.messages.count():

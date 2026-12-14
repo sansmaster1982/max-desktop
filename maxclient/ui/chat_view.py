@@ -170,6 +170,8 @@ class ChatView(QWidget):
         self._drafts: dict[int, str] = {}
         self._draft_owner = None
         self._text_attempts: dict[int, Event] = {}
+        # Every unfinished job matters on exit, even if a newer draft superseded it.
+        self._active_sends: set[Event] = set()
         self._reply_targets: dict[int, Message] = {}
         self._reply_target: Optional[Message] = None
         self._file_context = None
@@ -460,6 +462,7 @@ class ChatView(QWidget):
             self._drafts.clear()
             self._reply_targets.clear()
             self._text_attempts.clear()
+            self._active_sends.clear()
         elif not same and self.chat is not None:
             self._drafts[self.chat.id] = self.input.toPlainText()
         self.chat = chat
@@ -1498,6 +1501,19 @@ class ChatView(QWidget):
 
     # ───────────────────────── sending ─────────────────────────
 
+    def has_unfinished_work(self) -> bool:
+        """The active editor is authoritative, even after clearing a restored draft."""
+        if self._active_sends or self._voice_target is not None:
+            return True
+        active = self.chat.id if self.chat is not None else None
+        if active is not None and self.input.toPlainText().strip():
+            return True
+        return any(key != active and text.strip() for key, text in self._drafts.items())
+
+    def pause_for_close(self) -> None:
+        if self._voice_target is not None and self._recorder is not None:
+            self._recorder.pause()
+
     def _restore_unsent_text(self, chat_id, draft, reply, binding):
         """A failure before local storage may restore only an empty composer."""
         if binding is not None:
@@ -1551,6 +1567,7 @@ class ChatView(QWidget):
         origin = self._history_target
         stored = Event()
         self._text_attempts[chat_id] = stored
+        self._active_sends.add(stored)
 
         def pending():
             # The worker can finish before Qt delivers the queued display hint.
@@ -1558,6 +1575,9 @@ class ChatView(QWidget):
             hint.emit(chat_id, binding, origin)
 
         def complete(message=None, error=None):
+            if stored not in self._active_sends:
+                return
+            self._active_sends.discard(stored)
             if not isValid(self):
                 return
             if self._text_attempts.get(chat_id) is stored:
@@ -1653,9 +1673,11 @@ class ChatView(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, self._message_tr("Выберите файл"), "", file_filter)
         if not path or not self._media_target_current(target):
             return
-        text = self.input.toPlainText().strip()
+        draft = self.input.toPlainText()
         self.input.clear()
-        self._send_media_async(self.service.send_media, target[0], path, kind, text=text)
+        self._drafts.pop(target[0], None)
+        self._send_media_async(self.service.send_media, target[0], path, kind,
+                               caption_draft=draft, text=draft.strip())
 
     def _media_target(self):
         return self.chat.id, self._history_generation, self._capture_history_context()
@@ -1668,7 +1690,7 @@ class ChatView(QWidget):
             QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
         return False
 
-    def _send_media_async(self, method, chat_id: int, *args, **options) -> None:
+    def _send_media_async(self, method, chat_id: int, *args, caption_draft='', **options) -> None:
         """Queue a media send. An upload runs for minutes, so the stored pending row is
         shown as soon as the worker has written it, and the answer may find this view
         closed or another account signed in."""
@@ -1678,12 +1700,28 @@ class ChatView(QWidget):
         if binding is not None:
             options['context'] = binding[1]
         origin = self._history_target
-        options['on_pending'] = lambda: hint.emit(chat_id, binding, origin)
+        stored = Event()
+        self._active_sends.add(stored)
+        if caption_draft:
+            self._text_attempts[chat_id] = stored
+
+        def pending():
+            # Mark the commit here, before the queued UI update can be delayed.
+            stored.set()
+            hint.emit(chat_id, binding, origin)
 
         def complete(message=None, error=None):
+            if stored not in self._active_sends:
+                return
+            self._active_sends.discard(stored)
+            latest = self._text_attempts.get(chat_id) is stored
+            if latest:
+                del self._text_attempts[chat_id]
             if not isValid(self) or getattr(self.service, 'my_id', None) != owner:
                 return
             if error is not None:
+                if latest and not stored.is_set():
+                    self._restore_unsent_text(chat_id, caption_draft, None, binding)
                 self._media_error(chat_id, error)
             else:
                 # send_media returns the stored message even when the upload failed, so
@@ -1692,8 +1730,11 @@ class ChatView(QWidget):
                     self._resume_after_send(chat_id, origin)
                 self._on_sent(chat_id, message)
 
-        run_async(method, chat_id, *args, **options,
-                  on_done=complete, on_error=lambda error: complete(error=error))
+        try:
+            run_async(method, chat_id, *args, on_pending=pending, **options,
+                      on_done=complete, on_error=lambda error: complete(error=error))
+        except RuntimeError:
+            complete(error=self._message_tr('Сообщение не отправлено'))
 
     def _media_error(self, chat_id: int, message: str) -> None:
         self._after_send(chat_id)
@@ -1769,8 +1810,8 @@ class ChatView(QWidget):
         if not isinstance(reason, str) or not reason:
             reason = 'Не удалось записать голосовое сообщение. Проверьте микрофон и доступ к папке для записи.'
         if os.name == 'nt' and device and isinstance(device, str):
-            from .media import MIC_OFF, NO_SOUND
-            if reason in (MIC_OFF, NO_SOUND):
+            from .media import INPUT_LOST, MIC_OFF, NO_SOUND
+            if reason in (INPUT_LOST, MIC_OFF, NO_SOUND):
                 self._voice_input_warning(reason, device)
                 return
         QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(reason))

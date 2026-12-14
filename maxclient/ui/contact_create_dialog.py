@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from weakref import WeakValueDictionary
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
@@ -18,6 +19,17 @@ from .async_runner import run_async
 
 _PREVIOUS_SAVE = 'Новые данные не отправлены. Проверка относится к предыдущему сохранению для этого номера.'
 _PREVIOUS_CONFIRMED = 'Предыдущее сохранение подтверждено. Новые данные не отправлены.'
+
+
+@dataclass
+class _PendingSave:
+    draft: dict | None
+    callbacks: list
+
+
+# UI thread only. The worker's completion owns the entry, even if the original
+# dialog is destroyed. The service lock alone cannot cover either queue gap.
+_PENDING_SAVES = WeakValueDictionary()
 
 
 @dataclass(frozen=True)
@@ -171,10 +183,14 @@ class ContactCreateDialog(QDialog):
     def _start(self, payload, verify):
         request = self._request = object()
         context = self._context
+        key = (id(self.service), id(context), payload['phone'])
+        pending = _PENDING_SAVES.get(key)
+        if not verify:
+            self._different_draft = pending is not None and pending.draft != payload
         self._enable_fields(False)
         self.save_button.setEnabled(False)
         self.verify_button.setEnabled(False)
-        self._message('Проверка сохранения…' if verify else 'Сохранение…')
+        self._message('Проверка сохранения…' if verify or pending is not None else 'Сохранение…')
 
         def done(result):
             if not isValid(self) or self._closed or self._request is not request:
@@ -218,14 +234,30 @@ class ContactCreateDialog(QDialog):
                 self._enable_fields(True)
                 self._input_changed()
 
+        # A new form may submit the same normalized phone while the first save
+        # or readback still awaits delivery. Share its result, never resend.
+        if pending is not None:
+            pending.callbacks.append(done)
+            return
+        pending = _PendingSave(None if self._different_draft else self._payload(), [done])
+        _PENDING_SAVES[key] = pending
+
+        def deliver(result):
+            if _PENDING_SAVES.get(key) is not pending:
+                return
+            del _PENDING_SAVES[key]
+            callbacks, pending.callbacks = pending.callbacks, []
+            for callback in callbacks:
+                callback(result)
+
         # An unclassified runner error may follow a write; never offer blind retry.
         try:
             run_async(_save, self.service, payload, context, verify,
-                      on_done=done, on_error=lambda _text: done(_Failure('Операция не завершена. Проверьте сохранение.', True)))
+                      on_done=deliver, on_error=lambda _text: deliver(_Failure('Операция не завершена. Проверьте сохранение.', True)))
         except Exception:
             # Queue setup has not returned a task; preserve a safe recovery path.
             # Do not assume the worker was never scheduled before the exception.
-            done(_Failure('Не удалось запустить операцию. Проверьте сохранение.', True))
+            deliver(_Failure('Не удалось запустить операцию. Проверьте сохранение.', True))
 
     def _enable_fields(self, enabled):
         for field in (self.first_name, self.last_name, self.phone):

@@ -1,4 +1,4 @@
-"""Portable alpha excludes WebEngine until its redistribution pack is reviewed."""
+"""The Windows build excludes WebEngine until its redistribution pack is reviewed."""
 import sys
 
 

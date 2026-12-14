@@ -32,6 +32,14 @@ LANGUAGE_SUBTITLES = ('Русский', 'Английский', 'Испанск�
 # Columns follow en, es, pt-BR, fr, uz, be. The public strings are in the separate
 # generated catalogue and retain their source provenance.
 _OWN = {
+    'Закрыть MAXIM?': ('Close MAXIM?', '¿Cerrar MAXIM?', 'Fechar o MAXIM?', 'Fermer MAXIM ?', 'MAXIM yopilsinmi?', 'Закрыць MAXIM?'),
+    'Черновики и незаконченные записи пропадут. Отправка сообщений может прерваться.': (
+        'Drafts and unfinished recordings will be lost. Messages may not finish sending.',
+        'Se perderán los borradores y las grabaciones sin terminar. El envío de mensajes podría interrumpirse.',
+        'Os rascunhos e as gravações em andamento serão perdidos. O envio de mensagens pode ser interrompido.',
+        'Les brouillons et les enregistrements en cours seront perdus. L’envoi de messages risque d’être interrompu.',
+        'Qoralamalar va tugallanmagan yozuvlar yo‘qoladi. Xabarlarni yuborish to‘xtashi mumkin.',
+        'Чарнавікі і незавершаныя запісы знікнуць. Адпраўка паведамленняў можа перапыніцца.'),
     'Отменить запись': ('Discard recording', 'Descartar grabación', 'Descartar gravação',
         'Annuler l’enregistrement', 'Yozuvni bekor qilish', 'Скасаваць запіс'),
     'Приостановить запись': ('Pause recording', 'Pausar grabación', 'Pausar gravação',
@@ -98,6 +106,13 @@ _OWN = {
     'Настройки микрофона': (
         'Microphone settings', 'Ajustes del micrófono', 'Configurações do microfone',
         'Paramètres du microphone', 'Mikrofon sozlamalari', 'Налады мікрафона'),
+    'Микрофон стал недоступен. Проверьте подключение и запишите сообщение заново.': (
+        'Microphone unavailable. Check the connection and record the message again.',
+        'El micrófono ya no está disponible. Comprueba la conexión y vuelve a grabar el mensaje.',
+        'O microfone ficou indisponível. Verifique a conexão e grave a mensagem novamente.',
+        'Le micro n’est plus disponible. Vérifiez le branchement et réenregistrez le message.',
+        'Mikrofon ishlamay qoldi. Ulanishni tekshiring va xabarni qayta yozing.',
+        'Мікрафон стаў недаступны. Праверце падключэнне і запішыце паведамленне нанова.'),
     'В записи нет звука. По данным Windows, микрофон заглушён. Проверьте значок микрофона рядом с громкостью входа и запишите сообщение заново.': (
         'The recording is silent. Windows reports that the microphone is muted. Check the microphone icon next to input volume and record again.',
         'La grabación no tiene sonido. Windows indica que el micrófono está silenciado. Revisa el icono junto al volumen de entrada y vuelve a grabar.',

@@ -8,16 +8,19 @@ import time
 
 from ..protocol.client import AuthenticatedSession, MaxError, MaxWriteNotStarted, MaxWriteOutcomeUnknown
 from ..protocol.folder_contracts import int64
+from ..protocol.conversation_lifecycle_contracts import chat_sync_time, same_chat_state
 from ..protocol.conversation_create_contracts import (
     CONVERSATION_CREATE, CONVERSATION_UPDATE, conversation_create_values,
     conversation_creation_limits, conversation_create_payload, conversation_create_reply,
     conversation_create_readback, conversation_description_reply,
 )
+from .conversation_action_capabilities import conversation_action_capabilities
 from .models import Chat
 
 UNKNOWN = ('Результат создания не подтверждён. Повторное создание заблокировано. '
            'Проверьте результат без повторной отправки.')
 DESCRIPTION_UNKNOWN = 'Чат создан. Сохранение описания не подтверждено; повторного создания не будет.'
+DESCRIPTION_NOT_SENT = 'Канал создан. Описание не было отправлено.'
 
 
 @dataclass(frozen=True)
@@ -99,18 +102,44 @@ class ConversationCreateServiceMixin:
     def _conversation_creation_observe(self, binding, pending, *, description=False):
         if 'chat_id' not in pending:
             raise MaxWriteOutcomeUnknown(UNKNOWN)
+        before = self._history_cache_write(binding, lambda: copy.deepcopy(
+            self._server_chats.get(pending['chat_id'])))
         client = self._require_history_context(binding)
         data = client.chat_info([pending['chat_id']], expected_session=binding[2])
         self._require_history_context(binding)
         raw = conversation_create_readback(data, pending['values'], binding[0], pending['chat_id'],
                                            description=description)
         def remember():
+            # A push may arrive while CHAT_INFO is in flight. Never roll back
+            # a newer restriction, role change or description with this reply.
+            current = self._server_chats.get(raw['id'])
+            if current:
+                observed = chat_sync_time(raw)
+                cached = chat_sync_time({'created': 0, 'lastEventTime': 0, **current})
+                if (observed < cached or observed == cached and current != before
+                        and not same_chat_state(current, raw)):
+                    raise ValueError('Сведения о чате изменились во время проверки')
             self._remember_chat_info({'chats': [raw]}, my_id=binding[0])
             chat = self.store.get_chat(raw['id'])
             if chat is None:
                 raise ValueError('MAX не подтвердил созданный чат')
             return copy.deepcopy(chat)
         return self._history_cache_write(binding, remember)
+
+    def _prepare_created_channel_description(self, binding, pending):
+        # The optional update is a separate edit. Recheck the current owner
+        # and the same restriction as the editor before reserving the write.
+        def prepare():
+            raw = self._server_chats.get(pending['chat_id'])
+            cap = conversation_action_capabilities(raw, {}, binding[0], {})
+            if (not cap['supported'] or cap['kind'] != 'channel' or not cap['owner']
+                    or cap['service'] or raw.get('status') != 'ACTIVE' or raw.get('restrictions', 0) & 4):
+                self.store.clear_conversation_creation(binding[0])
+                return False
+            pending['stage'] = 'description'
+            self.store.save_conversation_creation(binding[0], pending)
+            return True
+        return self._history_cache_write(binding, prepare)
 
     @staticmethod
     def _conversation_creation_frame(frame, opcode):
@@ -168,14 +197,20 @@ class ConversationCreateServiceMixin:
             if not values['description']:
                 self._conversation_creation_clear(binding)
                 return ConversationCreateResult(chat)
-            pending['stage'] = 'description'
-            self._conversation_creation_save(binding, pending)
+            if not self._prepare_created_channel_description(binding, pending):
+                return ConversationCreateResult(chat, False, DESCRIPTION_NOT_SENT)
             # The actual creation is complete. A55 failure cannot turn this into
             # another64 request, even after restarting or switching accounts.
             try:
                 client = self._require_history_context(binding)
-                frame = client._write_frame(CONVERSATION_UPDATE,
-                    {'chatId': pending['chat_id'], 'description': values['description']}, expected_session=context)
+                try:
+                    frame = client._write_frame(CONVERSATION_UPDATE,
+                        {'chatId': pending['chat_id'], 'description': values['description']}, expected_session=context)
+                except MaxWriteNotStarted:
+                    # Only a failed 55 dispatch proves the description was not
+                    # sent. A failed final CHAT_INFO must keep the journal.
+                    self._conversation_creation_clear(binding)
+                    return ConversationCreateResult(chat, False, DESCRIPTION_NOT_SENT)
                 self._require_history_context(binding)
                 self._conversation_creation_frame(frame, CONVERSATION_UPDATE)
                 if not frame.ok:
@@ -185,9 +220,6 @@ class ConversationCreateServiceMixin:
                 chat = self._conversation_creation_observe(binding, pending, description=True)
                 self._conversation_creation_clear(binding)
                 return ConversationCreateResult(chat)
-            except MaxWriteNotStarted:
-                self._conversation_creation_clear(binding)
-                return ConversationCreateResult(chat, False, 'Канал создан; описание не было отправлено.')
             except Exception:
                 self._require_history_context(binding)
                 return ConversationCreateResult(chat, False, DESCRIPTION_UNKNOWN)
@@ -209,11 +241,13 @@ class ConversationCreateServiceMixin:
             except Exception:
                 raise MaxWriteOutcomeUnknown(UNKNOWN) from None
             if pending['values']['description']:
-                # A crash before55 or an unknown55 stays pending without resend.
-                pending['stage'] = 'description'
-                self._conversation_creation_save(binding, pending)
                 raw = self._history_cache_write(binding, lambda: self._server_chats[chat.id])
                 if raw.get('description', '') != pending['values']['description']:
+                    # The writer persists 'description' before sending 55.
+                    # Only 'create' proves that no update could have gone out.
+                    if pending['stage'] == 'create':
+                        self._conversation_creation_clear(binding)
+                        return ConversationCreateResult(chat, False, DESCRIPTION_NOT_SENT)
                     return ConversationCreateResult(chat, False, DESCRIPTION_UNKNOWN)
             self._conversation_creation_clear(binding)
             return ConversationCreateResult(chat)

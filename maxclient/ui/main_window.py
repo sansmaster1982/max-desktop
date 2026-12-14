@@ -43,6 +43,7 @@ from ..core.i18n import tr
 from ..core.models import Chat, Message
 from ..core.service import MaxService
 from ..protocol.client import ConnectionState
+from ..protocol.errors import MaxTimeout
 from ..protocol.folder_contracts import int64
 from .async_runner import run_async
 from .chat_view import ChatView
@@ -108,6 +109,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         self.service = service
         self.settings = settings
         self._current_chat_id: Optional[int] = None
+        self._exit_prompt = None
+        self._exit_allowed = False
+        self.logged_out.connect(self._session_ended)
         self._chat_order: list[int] = []  # для инкрементального обновления списка
         self._code_dialog = None
         self._call_history_dialog = None
@@ -562,7 +566,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             if not isinstance(event, Message):
                 return
             msg = event
-        self._notifications.receive(msg)
+        read = getattr(self.service, 'delivery_already_read', None)
+        if not (callable(checker) and callable(read) and read(event) is True):
+            self._notifications.receive(msg)
         self.chat_view.on_incoming(msg)
         self._schedule_reload()
 
@@ -652,7 +658,13 @@ class MainWindow(ContactProfileMixin, QMainWindow):
                 and self._sidebar_pages.currentWidget() == self._contacts_workspace):
             self._contacts_workspace.refresh()
         metadata_binding = self.chat_view.chat_metadata_binding()
+        preview = self._chat_preview_dialog
         all_chats = self.service.list_chats()
+        if (preview is not None and preview is self._chat_preview_dialog and isValid(preview)
+                and preview.isVisible() and preview.context is not None):
+            row = next((chat for chat in all_chats if chat.id == preview.context.chat_id), None)
+            if row is not None:
+                preview.refresh_peer_receipts(row)
         if metadata_binding is not None:
             if not self.chat_view.chat_metadata_binding_current(metadata_binding):
                 return
@@ -1294,7 +1306,7 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             self._load_chat_row_folders(context, menu)
             self._load_chat_row_pin(context, menu)
 
-    def _load_chat_row_pin(self, context, menu):
+    def _load_chat_row_pin(self, context, menu, *, retry=True):
         pin_context = self._row_pin_context
         if (pin_context is None or not self._chat_row_current(context) or self._row_pin_job is not None
                 or self._row_pin_state is not None or self._row_action_job is not None):
@@ -1303,12 +1315,17 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         if not callable(method):
             return
         request = self._row_pin_job = object()
+        transient_failure = object()
 
         def work():
             if (not self._chat_row_current(context) or self._row_pin_job is not request
-                    or pin_context is not self._row_pin_context):
+                    or pin_context is not self._row_pin_context
+                    or self._row_menu is not menu or menu._revoked):
                 raise ValueError('The selected folder is no longer current')
-            return method(pin_context)
+            try:
+                return method(pin_context)
+            except (MaxTimeout, TimeoutError, ConnectionError):
+                return transient_failure
 
         def finish(result=None):
             if (not self._chat_row_current(context) or self._row_pin_job is not request
@@ -1316,6 +1333,10 @@ class MainWindow(ContactProfileMixin, QMainWindow):
                     or self._row_menu is not menu or menu._revoked):
                 return
             self._row_pin_job = None
+            # Retry only the popup's read, never an action or its readback.
+            if result is transient_failure and retry and menu.isVisible():
+                self._load_chat_row_pin(context, menu, retry=False)
+                return
             if not isinstance(result, dict) or result.get('context') is not pin_context:
                 return
             self._row_pin_state = result
@@ -1556,6 +1577,7 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             if not self._chat_row_current(context):
                 return
         request = self._row_action_job = object()
+        action_menu = self._row_menu
 
         def work():
             if (not self._chat_row_current(context) or self._row_action_job is not request
@@ -1573,6 +1595,11 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             self._row_action_job = None
             if not self._chat_row_current(context):
                 return
+            # A second popup reused the inflight binding and disabled rows.
+            # Its read frontier and action descriptors may now be stale.
+            menu = self._row_menu
+            if menu is not action_menu and menu is not None and isValid(menu):
+                menu.cancel()
             completed = confirmed_lifecycle_action(result, context, action) if not failed else None
             bot_result = bot_delete_result(result, context, action)
             if bot_operation and completed == 'delete' and bot_result is None:
@@ -2974,7 +3001,44 @@ class MainWindow(ContactProfileMixin, QMainWindow):
 
     # ───────────────────────── window ─────────────────────────
 
+    def _session_ended(self):
+        # The account has already been disconnected. Never leave its UI open.
+        self._exit_allowed = True
+        if self._exit_prompt is not None:
+            self._exit_prompt.reject()
+
+    def _confirm_close(self):
+        if self._exit_prompt is not None:
+            self._exit_prompt.raise_()
+            return
+        self.chat_view.pause_for_close()
+        lang = getattr(self.settings, 'ui_language', 'ru')
+        box = QMessageBox(self)
+        self._exit_prompt = box
+        box.setWindowTitle(__app_name__)
+        box.setText(tr('Закрыть MAXIM?', lang))
+        box.setInformativeText(tr('Черновики и незаконченные записи пропадут. Отправка сообщений может прерваться.', lang))
+        leave = box.addButton(tr('Закрыть', lang), QMessageBox.ButtonRole.DestructiveRole)
+        stay = box.addButton(tr('Отмена', lang), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(stay)
+        box.setEscapeButton(stay)
+
+        def finished(_result):
+            self._exit_prompt = None
+            discard = box.clickedButton() is leave
+            box.deleteLater()
+            if discard:
+                self._exit_allowed = True
+                self.close()
+
+        box.finished.connect(finished)
+        box.open()
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        if not self._exit_allowed and self.chat_view.has_unfinished_work():
+            event.ignore()
+            self._confirm_close()
+            return
         self._close_verification_codes()
         self._stop_incoming_presentation()
         self._stop_search()

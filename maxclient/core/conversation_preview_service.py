@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from .conversation_info_service import (
     ConversationContext, ConversationUnavailable, _contact_name, _finite, _id, _peer, _text,
 )
-from .models import Message
+from .models import Chat, Message
 
 
 @dataclass(frozen=True, eq=False)
@@ -23,6 +23,25 @@ class ConversationPreviewResult:
     title: str
     messages: tuple[Message, ...]
     anchor: int | float | None
+    peer_read_ids: frozenset[int] = frozenset()
+
+
+def _preview_read_ids(context, chat, raw, messages):
+    """Show the peer's confirmed receipts without moving either read cursor."""
+    if context.peer_id is None or context.peer_id == context.owner_id or context.chat_id == 0:
+        return frozenset()
+    # Import locally as MaxService composes this mixin. A sparse or delayed
+    # history reply must not erase a newer receipt in the owner-scoped store.
+    from .service import _dialog_peer_read_mark
+    mark = _dialog_peer_read_mark(raw, context.owner_id, context.peer_id)
+    if (chat is not None and chat.chat_type == 'DIALOG' and chat.peer_user_id == context.peer_id
+            and not chat.is_group and not chat.is_channel and _finite(chat.peer_read_mark)):
+        mark = max(mark or 0, chat.peer_read_mark)
+    if not mark:
+        return frozenset()
+    dialog = Chat(id=context.chat_id, chat_type='DIALOG', peer_user_id=context.peer_id,
+                  peer_read_mark=mark)
+    return frozenset(m.id for m in messages if dialog.read_by_peer(m, context.owner_id))
 
 
 def _metadata(context, cached, raw):
@@ -132,6 +151,7 @@ class ConversationPreviewServiceMixin:
             cached = self._require_conversation(context)
             _metadata(context, cached, raw)
             messages = tuple(self.store.visible_history_rows(context.owner_id, context.chat_id, messages)[-count:])
-            result = ConversationPreviewResult(context, _title(context, cached, raw), messages, anchor)
+            result = ConversationPreviewResult(context, _title(context, cached, raw), messages, anchor,
+                                               _preview_read_ids(context, cached[1], raw, messages))
             self._require_conversation(context)
             return result

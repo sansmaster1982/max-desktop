@@ -19,7 +19,7 @@ Each output directory must be new. Logs and source hash manifests are retained.
 The build produces `dist/MAXIM/MAXIM.exe` and an onedir ZIP. Keep the `_internal`
 directory and all DLLs with the executable; copying the EXE alone will not work.
 The EXE is unsigned; no Authenticode/SmartScreen reputation is claimed.
-The portable alpha also excludes QtWebEngine/WebChannel and Chromium. Mini-app
+The portable build also excludes QtWebEngine/WebChannel and Chromium. Mini-app
 actions stop before any service request and display an unavailable notice in the
 frozen executable. Their development source remains available separately.
 

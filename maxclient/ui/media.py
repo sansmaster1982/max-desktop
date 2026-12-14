@@ -44,6 +44,10 @@ try:
         QMediaRecorder,
     )
     from PySide6.QtMultimediaWidgets import QVideoWidget
+    try:
+        from PySide6.QtMultimedia import QtAudio as Audio
+    except ImportError:  # PySide6 6.8
+        from PySide6.QtMultimedia import QAudio as Audio
 
     MULTIMEDIA_AVAILABLE = True
 except Exception:  # noqa: BLE001
@@ -57,6 +61,7 @@ ENCODE_SILENT = 'На входе был сигнал, но запись полу
 _SAMPLE_FLOOR = 3  # signed 16-bit PCM
 _SIGNAL_MS = 10
 NO_SOUND = 'В записи нет звука. Проверьте микрофон и запишите сообщение заново.'
+INPUT_LOST = 'Микрофон стал недоступен. Проверьте подключение и запишите сообщение заново.'
 CHECK_FAILED = 'Не удалось проверить звук. Запишите сообщение заново.'
 
 
@@ -211,6 +216,9 @@ if MULTIMEDIA_AVAILABLE:
         def __init__(self, settings: Settings) -> None:
             super().__init__()
             self._settings = settings
+            self._devices = QMediaDevices(self)
+            self._devices.audioInputsChanged.connect(
+                self._check_input, Qt.ConnectionType.QueuedConnection)
             self._session = QMediaCaptureSession(self)
             # Qt 6.11's FFmpeg backend negotiates from the first real buffer.
             self._input = QAudioBufferInput(self)
@@ -292,12 +300,37 @@ if MULTIMEDIA_AVAILABLE:
                 else:
                     self.cancelled.emit()
 
+        def _input_lost(self):
+            self.failure_reason = INPUT_LOST
+            self._on_error()
+
+        def _source_failed(self):
+            try:
+                return (self._source.state() == Audio.State.StoppedState
+                        or self._source.error() in (Audio.Error.OpenError,
+                                                     Audio.Error.IOError,
+                                                     Audio.Error.FatalError))
+            except RuntimeError:
+                return True
+
+        def _check_input(self):
+            # Changing the default is harmless while our original endpoint
+            # still exists. Never resume on an implicit fallback microphone.
+            if not self._recording:
+                return
+            selected = self._device.id()
+            current = QMediaDevices.defaultAudioInput()
+            if not current.isNull() and current.id() == selected:
+                return
+            if not any(device.id() == selected for device in QMediaDevices.audioInputs()):
+                self._input_lost()
+
         def _start_source(self):
             self._source = QAudioSource(self._device, self._format, self)
             self._source.setBufferSize(self._format.bytesForDuration(500_000))
             self._io = self._source.start()
             if self._io is None:
-                self._on_error()
+                self._input_lost()
                 return
             self._last_data = self._last_progress = self._last_sound = time.monotonic()
             self._tick.start()
@@ -305,19 +338,43 @@ if MULTIMEDIA_AVAILABLE:
         def _stop_source(self):
             source, self._source, self._io = self._source, None, None
             if source is not None:
-                source.stop()
-                source.deleteLater()
+                try:
+                    source.stop()
+                    source.deleteLater()
+                except RuntimeError:
+                    # The native object can already be gone on device loss.
+                    pass
+
+        def _drain_source(self):
+            self._pump()
+            # A final read may return buffered PCM and report an error at
+            # the same time. After pause/send there is no next read to catch
+            # it, and audioInputsChanged may still be queued.
+            if not self._recording:
+                return
+            if self._source is not None and self._source_failed():
+                self._input_lost()
+                return
+            self._check_input()
+
+        def pause(self):
+            """A second close attempt must never resume the microphone."""
+            if self._recording and not self._paused:
+                self.toggle_pause()
 
         def toggle_pause(self):
             if not self._recording:
                 return
             if self._paused:
+                self._check_input()
+                if not self._recording:
+                    return
                 try:
                     self._start_source()
                 except RuntimeError:
-                    self._on_error()
+                    self._input_lost()
             else:
-                self._pump()
+                self._drain_source()
                 self._stop_source()
             if self._recording:
                 self._paused = not self._paused
@@ -358,9 +415,14 @@ if MULTIMEDIA_AVAILABLE:
             fmt = self._format
             if self._io is not None:
                 try:
+                    # A disconnected source can still have readable, older PCM.
+                    # Check the backend before handing it to the encoder.
+                    if self._source_failed():
+                        self._input_lost()
+                        return
                     pcm = bytes(self._io.readAll())
                 except RuntimeError:
-                    self._on_error()
+                    self._input_lost()
                     return
                 if pcm:
                     self._last_data = now
@@ -376,7 +438,7 @@ if MULTIMEDIA_AVAILABLE:
                             self._last_sound = now
                         self.quiet.emit(now - self._last_sound > 0.8)
                 elif now - self._last_data > 4:
-                    self._on_error()
+                    self._input_lost()
                     return
 
             # Retry encoder backpressure without losing or duplicating samples.
@@ -405,7 +467,7 @@ if MULTIMEDIA_AVAILABLE:
             """The send button is the only way to commit a recording."""
             if not self._recording:
                 return
-            self._pump()
+            self._drain_source()
             if not self._recording:
                 return
             self._recording = self._paused = False

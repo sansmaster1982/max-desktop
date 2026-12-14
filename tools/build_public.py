@@ -81,6 +81,12 @@ def main():
                  'BUILDING.md', 'PUBLIC_RELEASE.md', 'RELEASE_NOTES.md', 'LICENSE'):
         if (source / name).is_file():
             shutil.copyfile(source / name, bundle / name)
+    # The portable README uses the same relative image paths as the repository.
+    for resource in ('maxclient/resources/maxim_icon.png', 'docs/screenshots/chat.png',
+                     'docs/screenshots/chat-menu.png', 'docs/screenshots/appearance.png'):
+        dest = bundle / resource
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / resource, dest)
     smoke = out / 'smoke'
     smoke.mkdir()
     for key in ('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'MAX_DESKTOP_DATA_DIR'):

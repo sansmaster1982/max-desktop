@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS conversation_creation_journal (
     owner_id INTEGER PRIMARY KEY,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS contact_creation_salts (
+    owner_id INTEGER PRIMARY KEY, salt BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contact_creation_journal (
+    owner_id INTEGER NOT NULL, phone_digest BLOB NOT NULL,
+    operation_id BLOB NOT NULL, name_digest BLOB NOT NULL,
+    contact_id INTEGER, is_new INTEGER, ack_time INTEGER,
+    PRIMARY KEY(owner_id,phone_digest), UNIQUE(owner_id,operation_id)
+);
 CREATE TABLE IF NOT EXISTS conversation_action_journal (
     owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(owner_id,chat_id)
@@ -175,6 +184,39 @@ def _refresh_signed_photos(old, incoming, raw):
     for previous, field, candidate in updates:
         setattr(previous, field, candidate)
     return bool(updates)
+
+
+def _media_echo_key(item):
+    """Only an unambiguous upload ID can corroborate a missing send ACK."""
+    if not isinstance(item, dict) or item.get('deleted', False) is not False:
+        return None
+    kind = item.get('_type')
+    keys = {'FILE': 'fileId', 'AUDIO': 'audioId', 'VIDEO': 'videoId'}
+    if not isinstance(kind, str) or kind not in keys or item.get('type', kind) != kind:
+        return None
+    # Photos provide only a temporary token. Never persist it as an identity.
+    field = keys[kind]
+    value = item.get(field)
+    if (type(value) is not int or not 0 < value < 2**63
+            or any(key in item for key in keys.values() if key != field)):
+        return None
+    if kind == 'VIDEO':
+        subtype = item.get('videoType', 0)
+        if type(subtype) is not int or subtype not in (0, 1):
+            return None
+        if subtype == 1:
+            kind = 'VIDEO_MSG'
+    return kind, value
+
+
+def _matches_echo_media(attaches, key):
+    if key is None:
+        return not attaches
+    if len(attaches) != 1:
+        return False
+    attach = attaches[0]
+    kind = 'VIDEO_MSG' if attach.type == 'VIDEO' and attach.round_video is True else attach.type
+    return not attach.deleted and type(attach.file_id) is int and (kind, attach.file_id) == key
 
 
 class Store:
@@ -381,6 +423,66 @@ class Store:
                              (json.dumps(merged, ensure_ascii=False, allow_nan=False),))
         return merged
 
+    # Reservations outlive a cache clear. Only the matching owner and operation
+    # can acknowledge or release one. No draft or contact DTO is stored here.
+    def contact_creation_salt(self, owner_id: int) -> bytes | None:
+        with self.account_scope(owner_id), self._db:
+            if not self._db.execute('PRAGMA database_list').fetchone()['file']:
+                return None  # An ephemeral cache has no state to recover on restart.
+            self._db.execute('INSERT OR IGNORE INTO contact_creation_salts VALUES(?,randomblob(16))',
+                             (owner_id,))
+            return self._db.execute('SELECT salt FROM contact_creation_salts WHERE owner_id=?',
+                                    (owner_id,)).fetchone()[0]
+
+    def pending_contact_creation(self, owner_id, phone_digest, *, reserve=None):
+        """Optionally claim this number, returning the winner even with competing writers."""
+        with self.account_scope(owner_id), self._db:
+            if reserve is not None:
+                self._db.execute('INSERT INTO contact_creation_journal '
+                                 '(owner_id,phone_digest,operation_id,name_digest) VALUES(?,?,?,?) '
+                                 'ON CONFLICT(owner_id,phone_digest) DO NOTHING',
+                                 (owner_id, phone_digest, *reserve))
+            return self._db.execute('SELECT operation_id,name_digest,contact_id,is_new,ack_time '
+                                    'FROM contact_creation_journal WHERE owner_id=? AND phone_digest=?',
+                                    (owner_id, phone_digest)).fetchone()
+
+    def acknowledge_contact_creation(self, owner_id, operation_id, contact_id, is_new, ack_time):
+        with self.account_scope(owner_id), self._db:
+            changed = self._db.execute('UPDATE contact_creation_journal SET contact_id=?,is_new=?,ack_time=? '
+                                       'WHERE owner_id=? AND operation_id=? AND contact_id IS NULL',
+                                       (contact_id, is_new, ack_time, owner_id, operation_id))
+            if changed.rowcount != 1:
+                raise ValueError('Сохранение контакта уже изменилось')
+
+    def clear_contact_creation(self, owner_id, operation_id):
+        # A session can change before a write even starts. Only the caller's
+        # unguessable operation ID and its original owner may release a claim.
+        with self._lock, self._db:
+            changed = self._db.execute('DELETE FROM contact_creation_journal WHERE owner_id=? AND operation_id=?',
+                                       (owner_id, operation_id))
+            if changed.rowcount != 1:
+                raise ValueError('Сохранение контакта уже изменилось')
+
+    @contextmanager
+    def commit_contact_creation(self, owner_id, contact_id, operation_id, *, phone_digest, from_lookup):
+        """Claim the exact readback and install the contact in one local transaction."""
+        with self.account_scope(owner_id), self._db:
+            if operation_id is not None:
+                # A second SQLite connection may have changed the owner or
+                # completed this operation while the readback was in flight.
+                # DELETE takes the writer lock and rolls back with the contact.
+                changed = self._db.execute(
+                    "DELETE FROM contact_creation_journal WHERE owner_id=? AND operation_id=? "
+                    "AND phone_digest=? AND contact_id IS ? AND EXISTS (SELECT 1 FROM cache_metadata "
+                    "WHERE key='owner_id' AND value=?)",
+                    (owner_id, operation_id, phone_digest, None if from_lookup else contact_id, str(owner_id)))
+                if changed.rowcount != 1:
+                    raise ValueError('Аккаунт или сохранение контакта уже изменились')
+            self._db.execute(
+                "DELETE FROM local_contact_visibility WHERE owner_id=? AND contact_id=?",
+                (owner_id, contact_id))
+            yield
+
     # ───────────────────────── chats ─────────────────────────
 
     def load_conversation_creation(self, owner_id: int):
@@ -550,6 +652,19 @@ class Store:
             self._db.execute("UPDATE chats SET unread=? WHERE id=?", (unread, chat_id))
             self._db.commit()
 
+    def incoming_read_window(self, owner, chat_id, start, mark, end, *, include_end=True):
+        """Count incoming rows and the part after mark, optionally excluding the preview time."""
+        with self.account_scope(owner):
+            row = self._db.execute(
+                """SELECT COUNT(*), COUNT(CASE WHEN time_ms > ? THEN 1 END)
+                   FROM messages
+                   WHERE chat_id=? AND time_ms>? AND time_ms<=? AND (? OR time_ms<?)
+                     AND server_id IS NOT NULL AND time_confirmed=1
+                     AND status='sent' AND outgoing=0 AND sender<>?""",
+                (mark, chat_id, start, end, include_end, end, owner),
+            ).fetchone()
+            return row[0], row[1]
+
     def set_chat_peer(self, chat_id: int, peer_user_id: int) -> None:
         """Запомнить peer userId диалога (1:1). Используется для отправки по
         userId и для подстановки имени собеседника из контактов."""
@@ -599,12 +714,15 @@ class Store:
         if c.is_verified or (c.server_fields and "is_verified" in c.server_fields):
             updates.append("is_verified=excluded.is_verified")
         with self._lock:
+            # The creation journal and visibility change share the outer commit.
+            standalone = not self._db.in_transaction
             self._db.execute(
                 "INSERT INTO contacts(id,name,phone,avatar_url,is_verified) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET " + ",".join(updates),
                 (c.id, c.name, c.phone, c.avatar_url, int(c.is_verified)),
             )
-            self._db.commit()
+            if standalone:
+                self._db.commit()
 
     def list_contacts(self, query: str = "") -> list[Contact]:
         with self._lock:
@@ -741,15 +859,15 @@ class Store:
         self._db.execute(
             """INSERT INTO messages(chat_id, server_id, sender, text, time_ms,
                                     outgoing, status, local_id, attaches, reaction_info, link_json, update_time_ms, forwarded_json,
-                                    time_confirmed)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                    time_confirmed, outbox_cid)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 m.chat_id, m.id, m.sender, m.text, m.time_ms,
                 int(m.outgoing), m.status, m.local_id, attaches_json,
                 json.dumps(parse_reaction_info(m.reaction_info), ensure_ascii=False),
                 json.dumps(parse_message_link(m.link, chat_id=m.chat_id, message_id=m.id), ensure_ascii=False),
                 m.update_time_ms,
-                json.dumps(forwarded_to_data(m.forwarded), ensure_ascii=False), int(m.time_confirmed),
+                json.dumps(forwarded_to_data(m.forwarded), ensure_ascii=False), int(m.time_confirmed), m.outbox_cid,
             ),
         )
         return True
@@ -769,20 +887,39 @@ class Store:
                 )
             self._db.commit()
 
-    def track_text_send(self, chat_id: int, local_id: str, owner: int, cid: int) -> None:
-        """Persist the transport id before sending, including across a restart."""
+    def track_outgoing(self, chat_id: int, local_id: str, owner: int, cid: int, *, media=None) -> None:
+        """Save the outgoing ID and, if available, the upload ID in one transaction."""
         if type(cid) is not int or not 0 < cid < 2**63:
             raise ValueError('Invalid client message id')
         with self.account_scope(owner), self._db:
+            serialized = None
+            if media is not None:
+                key = _media_echo_key(media)
+                if key is None:
+                    return  # Only an explicit ACK will confirm this upload.
+                row = self._db.execute(
+                    "SELECT attaches FROM messages WHERE chat_id=? AND local_id=? AND sender=?",
+                    (chat_id, local_id, owner)).fetchone()
+                items = json.loads(row['attaches']) if row and row['attaches'] else []
+                if len(items) != 1 or items[0]['type'] != key[0]:
+                    raise ValueError('Outgoing attachment changed')
+                items[0]['file_id'] = key[1]
+                serialized = json.dumps(items, ensure_ascii=False)
             result = self._db.execute(
-                "UPDATE messages SET outbox_cid=? WHERE chat_id=? AND local_id=? AND sender=? "
+                "UPDATE messages SET outbox_cid=?, attaches=COALESCE(?,attaches) "
+                "WHERE chat_id=? AND local_id=? AND sender=? "
                 "AND outgoing=1 AND server_id IS NULL AND status='pending' AND outbox_cid IS NULL",
-                (cid, chat_id, local_id, owner))
+                (cid, serialized, chat_id, local_id, owner))
             if result.rowcount != 1:
                 raise ValueError('Outgoing message is no longer pending')
 
     def reconcile_text_echo(self, chat_id: int, raw: dict, owner: int) -> Optional[Message]:
-        """Only a matching server copy may settle a text send with a missing ACK."""
+        if raw.get('attaches', []) != []:
+            return None
+        return self.reconcile_outgoing_echo(chat_id, raw, owner)
+
+    def reconcile_outgoing_echo(self, chat_id: int, raw: dict, owner: int) -> Optional[Message]:
+        """Only a matching server copy may settle an outgoing send with a missing ACK."""
         cid = raw.get('cid')
         if (type(cid) is not int or not 0 < cid < 2**63 or type(owner) is not int
                 or not message_chat_matches(raw, chat_id)
@@ -791,8 +928,18 @@ class Store:
                 or not _finite_file_number(raw.get('time')) or not 0 < raw['time'] < 2**63
                 or raw.get('type') != 'USER' or raw.get('status') not in (None, 'EDITED')
                 or raw.get('deleted') or raw.get('removed') or 'delayedAttributes' in raw
-                or not isinstance(raw.get('text'), str) or not raw['text']
-                or raw.get('attaches', []) != [] or raw.get('attachments', []) != [] or 'postId' in raw):
+                or raw.get('attachments', []) != [] or 'postId' in raw):
+            return None
+        items = raw.get('attaches', [])
+        key = None
+        if items != []:
+            if not isinstance(items, list) or len(items) != 1 or raw.get('link') is not None:
+                return None
+            key = _media_echo_key(items[0])
+            if key is None:
+                return None
+        text = raw.get('text', '')
+        if not isinstance(text, str) or not text and key is None:
             return None
         link = parse_message_link(raw.get('link'), chat_id=chat_id, message_id=raw['id'])
         if raw.get('link') is not None and (not link or link['type'] != 'REPLY'):
@@ -801,25 +948,77 @@ class Store:
             if self.cache_owner != owner:
                 return None
             rows = self._db.execute(
-                "SELECT * FROM messages WHERE chat_id=? AND outbox_cid=? LIMIT 2",
+                "SELECT * FROM messages WHERE chat_id=? AND outbox_cid=? AND local_id IS NOT NULL LIMIT 2",
                 (chat_id, cid)).fetchall()
             if len(rows) != 1:
                 return None
             row = rows[0]
+            staged = self._row_to_msg(row)
             if (row['server_id'] is not None or row['status'] not in ('pending', 'unknown')
                     or row['sender'] != owner or not row['outgoing'] or not row['local_id']
-                    or row['text'] != raw['text'] or self._row_to_msg(row).link != link):
+                    or row['text'] != text or staged.link != link
+                    or bool(row['attaches']) != (key is not None)
+                    or not _matches_echo_media(staged.attaches, key)):
                 return None
             # A partial push without cid may have been cached before a fuller
             # history item. It must not already belong to another local send.
             prior = self.message(chat_id, raw['id'])
-            if prior is not None and (prior.local_id or not prior.outgoing or prior.sender != owner
-                                      or prior.text != row['text'] or prior.forwarded is not None
-                                      or prior.link is not None and prior.link != link
-                                      or prior.attaches or prior.status != 'sent'):
-                return None
+            if prior is not None:
+                if (prior.local_id or not prior.outgoing or prior.sender != owner or prior.status != 'sent'
+                        or prior.outbox_cid not in (None, cid)):
+                    return None
+                if (prior.text != text or prior.forwarded is not None
+                        or prior.link is not None and prior.link != link
+                        or prior.attaches and not _matches_echo_media(prior.attaches, key)):
+                    # A later push may replace the visible content. Remember the
+                    # conflict so that replaying it cannot settle this local send.
+                    # Zero is never a valid outgoing client ID.
+                    with self._db:
+                        self._db.execute("UPDATE messages SET outbox_cid=0 WHERE chat_id=? "
+                                         "AND server_id=? AND local_id IS NULL", (chat_id, raw['id']))
+                    return None
             return self.apply_message_ack(chat_id, raw, local_id=row['local_id'],
                                           my_id=owner, outgoing=True, replay=True)
+
+    def validate_send_ack(self, chat_id, raw, owner, local_id, upload):
+        """Check explicit send identities before any chat or message mutation."""
+        if 'sender' in raw and (type(raw['sender']) is not int or raw['sender'] != owner):
+            raise ValueError('Conflicting sender')
+        key = _media_echo_key(upload)
+        with self._lock:
+            existing = self.message(chat_id, raw['id'])
+            if existing is not None:
+                if (not existing.outgoing or existing.sender != owner
+                        or existing.local_id not in (None, local_id)):
+                    raise ValueError('Message already belongs to a different send')
+                if existing.outbox_cid is not None:
+                    pending = self._db.execute(
+                        'SELECT outbox_cid FROM messages WHERE local_id=? AND sender=?',
+                        (local_id, owner)).fetchone()
+                    if pending is None or pending[0] != existing.outbox_cid:
+                        raise ValueError('Conflicting outgoing client id')
+                if key and existing.attaches and not _matches_echo_media(existing.attaches, key):
+                    raise ValueError('Conflicting upload in cached message')
+                if (upload is not None and not existing.attaches
+                        and 'attaches' not in raw and 'attachments' not in raw):
+                    # Merging these two partial replies would discard the
+                    # only row containing the attachment and its client id.
+                    raise ValueError('Missing upload in both push and acknowledgment')
+        if upload is None:
+            return
+        # A short ACK can omit the attachment. When present, validate both
+        # spellings understood by the cache before allowing either to replace it.
+        for field in ('attaches', 'attachments'):
+            if field not in raw:
+                continue
+            items = raw[field]
+            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+                raise ValueError('Ambiguous upload acknowledgment')
+            item = items[0]
+            if (item.get('_type', upload.get('_type')) != upload.get('_type')
+                    or item.get('deleted', False) is not False
+                    or key is not None and _media_echo_key(item) != key):
+                raise ValueError('Conflicting upload in send acknowledgment')
 
     def confirmed_local_send(self, chat_id: int, local_id: str) -> Optional[Message]:
         with self._lock:
@@ -923,6 +1122,8 @@ class Store:
                 changes['update_time_ms'] = supplied_version
             if local_id is not None:
                 changes["local_id"] = local_id
+                if replay and type(raw.get('cid')) is int and 0 < raw['cid'] < 2**63:
+                    changes['outbox_cid'] = raw['cid']
             if allow_content and isinstance(raw.get("text"), str):
                 changes["text"] = raw["text"]
             if allow_content and type(raw.get("sender")) is int:
@@ -1797,6 +1998,7 @@ class Store:
             text=r["text"] or "", time_ms=r["time_ms"] or 0, time_confirmed=bool(r["time_confirmed"]),
             outgoing=bool(r["outgoing"]), status=r["status"] or "sent",
             local_id=r["local_id"], attaches=attaches,
+            outbox_cid=r['outbox_cid'],
             reaction_info=reaction_info,
             link=link,
             update_time_ms=r['update_time_ms'],

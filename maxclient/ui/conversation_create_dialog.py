@@ -455,6 +455,10 @@ class ConversationCreateDialog(QDialog):
             if active and lease['running']:
                 return {'has_chat_id': False}  # Do not read a journal midway through creation.
             pending = self.service.pending_conversation_creation(context=self._context)
+            # A reconnect replaces the context, but the previous worker still
+            # holds the service's creation lock. Never act on a partial journal.
+            if pending is not None and lease is not None and lease['running']:
+                return {'has_chat_id': False}
             if active and pending is None:
                 return {'has_chat_id': False}
             return pending
@@ -466,7 +470,7 @@ class ConversationCreateDialog(QDialog):
         pending = self._pending()
         if pending is not None:
             lease = _UI_WRITES.get(self.service)
-            if lease is not None and lease['context'] is self._context and lease['running']:
+            if lease is not None and lease['running']:
                 lease['waiting_dialog'] = ref(self)
             self._uncertain = True
             self._enable_fields(False)
@@ -476,12 +480,14 @@ class ConversationCreateDialog(QDialog):
 
     def _previous_finished(self, result, context):
         """Refresh a reopened form without navigating or resending on its behalf."""
-        if (not self._current() or self._context is not context or self._request is not None
-                or self._restore_pending()):
+        if not self._current() or self._request is not None or self._restore_pending():
             return
         self._reset_form()
         self._message_source = None
         self.result_label.hide()
+        # Only the new session's own journal may affect its form after reconnect.
+        if self._context is not context:
+            return
         if isinstance(result, _Failure):
             self._message(result.message)
         elif self._valid_result(result) and not result.description_confirmed:

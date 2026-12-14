@@ -1,4 +1,4 @@
-# Qt / PySide notices for the MAXIM portable alpha
+# Qt / PySide notices for the MAXIM portable build
 
 Prepared 2026-11-09 for PySide6, PySide6-Essentials, PySide6-Addons and Shiboken6 **6.11.1**, using the installed package metadata and official upstream `v6.11.1` sources. This appendix records provenance and coverage; it is not a legal certification or a claim that every redistribution obligation has been discharged.
 
@@ -18,9 +18,9 @@ The portable build is intended to retain the Qt Core/Gui/Widgets/Network, Multim
 - [`FFmpeg-Qt-6.11.1`](third_party_licenses/FFmpeg-Qt-6.11.1) contains the original Qt Multimedia FFmpeg attribution and eight accompanying license texts. The pinned Qt source identifies **FFmpeg 7.1.3**, plus its libjpeg, zlib and Boost attributions. The record describes the upstream Qt online-installer FFmpeg configuration; it does not independently prove the configure options of every DLL in a Python wheel. [Exact upstream record](https://github.com/qt/qtmultimedia/blob/v6.11.1/src/3rdparty/ffmpeg/qt_attribution.json).
 - Upstream source and build references: [QtBase v6.11.1](https://github.com/qt/qtbase/tree/v6.11.1), [QtMultimedia v6.11.1](https://github.com/qt/qtmultimedia/tree/v6.11.1), [QtSvg v6.11.1](https://github.com/qt/qtsvg/tree/v6.11.1), [FFmpeg n7.1.3](https://github.com/FFmpeg/FFmpeg/tree/n7.1.3), [Qt FFmpeg build instructions](https://doc.qt.io/qt-6.11/qtmultimedia-building-ffmpeg.html).
 
-## WebEngine is excluded from this portable alpha
+## WebEngine is excluded from this portable build
 
-The packaging decision for this alpha excludes QtWebEngineCore, QtWebEngineWidgets, QtWebEngineQuick and QtWebChannel, their process/resources, and disables the associated bundled mini-app functionality. The final bundle must be inspected for WebEngine DLLs, QtWebEngineProcess and WebEngine PAK files before this exclusion is claimed. Application source can retain optional integration code for future builds.
+The packaging decision for this build excludes QtWebEngineCore, QtWebEngineWidgets, QtWebEngineQuick and QtWebChannel, their process/resources, and disables the associated bundled mini-app functionality. The final bundle must be inspected for WebEngine DLLs, QtWebEngineProcess and WebEngine PAK files before this exclusion is claimed. Application source can retain optional integration code for future builds.
 
 `QtWebEngine-6.11.1/CHROMIUM_LICENSE.txt` and `FFMPEG_LICENSE.md` are reference copies from the exact Chromium submodule selected by QtWebEngine `v6.11.1`: commit `58c11ad487f8a237cf0ac71cc3e818b52db150df`. They are **not** a complete Chromium third-party notice collection. An attempt to locate an aggregate credits document in the installed resource PAK did not find it; no partial extracted scripts are included. Reintroducing WebEngine requires its complete build-specific third-party notices and source/distribution review. [Pinned Chromium source](https://github.com/qt/qtwebengine-chromium/tree/58c11ad487f8a237cf0ac71cc3e818b52db150df).
 

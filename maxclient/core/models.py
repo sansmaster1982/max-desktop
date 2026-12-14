@@ -160,6 +160,8 @@ class Attach:
     share_title: Optional[str] = None
     share_description: Optional[str] = None
     share_url: Optional[str] = None
+    # Preserve the wire subtype across cache reloads without changing the video player.
+    round_video: bool = False
 
     @classmethod
     def from_server(cls, m: dict, *, file_item_type='REGULAR', file_context_confirmed=True,
@@ -181,6 +183,8 @@ class Attach:
                                for key in ('title', 'description', 'url', 'host')))
         return cls(
             type=t,
+            round_video=(m.get('_type') == A_VIDEO and type(m.get('videoType')) is int
+                         and m['videoType'] == 1),
             token=_str_or_none(m.get("token") or m.get("photoToken")),
             file_id=(m.get('fileId') if _finite_file_number(m.get('fileId')) else None) if t == A_FILE else _to_int(
                 m.get("fileId") or m.get("videoId") or m.get("audioId") or m.get("id")
@@ -433,6 +437,8 @@ class Message:
     update_time_ms: int | float | None = None
     forwarded: Optional[ForwardedMessage] = None
     time_confirmed: bool = True  # False while an ID-only ACK still displays the local send time.
+    # Local bookkeeping only. A partial server copy can precede the full history.
+    outbox_cid: Optional[int] = field(default=None, repr=False, compare=False)
 
     @property
     def display_source(self) -> str:
@@ -518,6 +524,7 @@ class Message:
     def from_server(cls, chat_id: int, m: dict, my_id: Optional[int]) -> "Message":
         sender = _to_int(m.get("sender"))
         attaches = server_attaches(m)
+        cid = m.get('cid')
         return cls(
             chat_id=chat_id,
             id=_to_int(m.get("id")),
@@ -526,6 +533,8 @@ class Message:
             time_ms=_sanitize_time(m["time"]) if "time" in m else 0,
             time_confirmed="time" in m,
             outgoing=(my_id is not None and sender == my_id),
+            outbox_cid=(cid if my_id is not None and sender == my_id
+                        and type(cid) is int and 0 < cid < 2**63 else None),
             status="sent",
             attaches=attaches,
             reaction_info=parse_reaction_info(m.get("reactionInfo")),

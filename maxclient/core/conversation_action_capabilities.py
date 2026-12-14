@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 
 from ..protocol.folder_contracts import int64
+from .conversation_write_capabilities import _id_rows
 
 
 def _finite(value):
@@ -23,16 +24,9 @@ def _bits(value):
 
 
 def _ids(mapping):
-    if not isinstance(mapping, dict):
-        return None
-    result = set()
-    for key in mapping:
-        if isinstance(key, str) and len(key) <= 20 and key.lstrip('-').isascii() and key.lstrip('-').isdigit():
-            key = int(key)
-        if not int64(key):
-            return None
-        result.add(key)
-    return result
+    # Use the same member identities for the menu and the write check.
+    rows = _id_rows(mapping)
+    return set(rows) if rows is not None else None
 
 
 def _admin_ids(mapping):
