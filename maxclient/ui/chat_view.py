@@ -241,8 +241,8 @@ class ChatView(QWidget):
         self.latest_button.hide()
         self.latest_button.clicked.connect(self._jump_to_latest)
         h.addWidget(self.latest_button)
-        self.call_button = self._header_button('phone', 'Голосовые звонки пока недоступны')
-        self.video_button = self._header_button('video', 'Видеозвонки пока недоступны')
+        self.call_button = self._header_button('phone', 'Позвонить')
+        self.video_button = self._header_button('video', 'Видеозвонок')
         self.call_button.setEnabled(False)
         self.video_button.setEnabled(False)
         self.call_button.clicked.connect(lambda: self._request_call(False))
@@ -741,14 +741,24 @@ class ChatView(QWidget):
         return found
 
     def update_call_availability(self):
-        checker = getattr(self.service, 'calls_available', None)
-        available = bool(callable(checker) and checker(self.chat))
+        reason_for = getattr(self.service, 'call_unavailable_reason', None)
+        if callable(reason_for):
+            reason = reason_for(self.chat)
+            available = reason == ''
+        else:
+            checker = getattr(self.service, 'calls_available', None)
+            available = bool(callable(checker) and checker(self.chat))
+            reason = 'Звонок этому контакту сейчас недоступен'
         for button, title in ((self.call_button, 'Позвонить'), (self.video_button, 'Видеозвонок')):
             button.setEnabled(available)
-            button.setToolTip(title if available else 'Звонок этому контакту сейчас недоступен')
+            explanation = (f'Откроется панель звонка. Нажмите «{title}» для вызова.\n'
+                           'Звонки через MAX проходят без шифрования Dark Message.'
+                           if available else str(reason))
+            button.setToolTip(explanation)
+            button.setAccessibleDescription(explanation)
 
     def _request_call(self, is_video):
-        if self.chat is not None:
+        if self.chat is not None and (self.video_button if is_video else self.call_button).isEnabled():
             self.call_requested.emit(self.chat, is_video)
 
     def _on_history(self, chat_id: int, generation: int, messages: list[Message], context=None,

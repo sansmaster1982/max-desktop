@@ -411,9 +411,9 @@ class Store:
                 if not isinstance(incoming['experiments'], dict):
                     raise ValueError('Config experiments must be structured')
                 # Shipped experiments replace the previous map, unlike server
-                # merges. Retain only the two evidenced text-edit limits.
+                # merges. Retain supported text limits and call availability.
                 merged['experiments'] = {key: value for key, value in incoming['experiments'].items()
-                    if key in ('max-cname-length', 'max-description-length')}
+                    if key in ('max-cname-length', 'max-description-length', 'p2p-calls-enabled')}
             if "hash" in incoming:
                 if not isinstance(incoming["hash"], str):
                     raise ValueError("Config hash must be a string")

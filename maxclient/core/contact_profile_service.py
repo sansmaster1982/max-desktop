@@ -250,6 +250,19 @@ class ContactProfileServiceMixin:
         first, last = _names(raw)
         title = _person_name(raw) or (cached.display if cached else f'Контакт {context.contact_id}')
         dialog = self._history_cache_write(binding, lambda: self.dialog_for_contact(context.contact_id))
+        # Calling is possible only for an already confirmed direct dialog.
+        # Looking at a contact never resolves a new chat or starts a call.
+        can_call = False
+        call_reason = 'Звонок доступен в личном чате с другим человеком.'
+        if (isinstance(dialog, Chat) and dialog.chat_type == 'DIALOG' and int64(dialog.id)
+                and not dialog.is_group and not dialog.is_channel and int64(dialog.peer_user_id)
+                and dialog.peer_user_id == context.contact_id and not own and not service
+                and not _has_contact_flag(raw, 'BOT') and blocked is False and not pending
+                and callable(getattr(self, 'calls_available', None))):
+            can_call = self.calls_available(dialog) is True
+            if not can_call:
+                reason_for = getattr(self, 'call_unavailable_reason', None)
+                call_reason = reason_for(dialog) if callable(reason_for) else ''
         # CONTACT_INFO's optional phone omission does not erase a number the
         # user already supplied/read for this exact owner/contact. Keep its
         # origin explicit; never derive a phone from the ID or another record.
@@ -271,8 +284,9 @@ class ContactProfileServiceMixin:
                  'is_local_hidden': hidden,
                  'pending': pending, 'action_status': UNKNOWN if pending else '',
                  'chat_id': dialog.id if dialog else None,
+                 'call_unavailable_reason': '' if can_call else call_reason,
                  'availability': {'chat': dialog is not None or binding[0] > 0 and context.contact_id > 0,
-                    'call': False, 'video': False,
+                    'call': can_call, 'video': can_call,
                     'add': fresh and not added and not own and not service and not pending,
                     'edit': fresh and added and not own and not pending,
                     'delete': fresh and added and not own and not pending,
@@ -285,7 +299,7 @@ class ContactProfileServiceMixin:
             and self._server_contacts.get(context.contact_id, {}) == raw)
         if current_raw != raw or not same_observation:
             state['fresh'] = False
-            for capability in ('add', 'edit', 'delete', 'hide_local', 'block', 'unblock'):
+            for capability in ('add', 'edit', 'delete', 'hide_local', 'block', 'unblock', 'call', 'video'):
                 state['availability'][capability] = False
         return state
 

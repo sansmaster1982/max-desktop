@@ -1,11 +1,46 @@
 {
-  "status": "reference_only_excluded_from_portable_alpha",
+  "status": "qt_webengine_documented_attributions",
   "qt_version": "6.11.1",
   "qt_source": "https://github.com/qt/qtwebengine/tree/v6.11.1",
   "chromium_submodule_commit": "58c11ad487f8a237cf0ac71cc3e818b52db150df",
-  "complete_chromium_notices": false,
+  "complete_chromium_notices": null,
   "files": [
-    {"file": "CHROMIUM_LICENSE.txt", "url": "https://raw.githubusercontent.com/qt/qtwebengine-chromium/58c11ad487f8a237cf0ac71cc3e818b52db150df/chromium/LICENSE"},
-    {"file": "FFMPEG_LICENSE.md", "url": "https://raw.githubusercontent.com/qt/qtwebengine-chromium/58c11ad487f8a237cf0ac71cc3e818b52db150df/chromium/third_party/ffmpeg/LICENSE.md"}
-  ]
+    {
+      "file": "CHROMIUM_LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/qt/qtwebengine-chromium/58c11ad487f8a237cf0ac71cc3e818b52db150df/chromium/LICENSE"
+    },
+    {
+      "file": "FFMPEG_LICENSE.md",
+      "url": "https://raw.githubusercontent.com/qt/qtwebengine-chromium/58c11ad487f8a237cf0ac71cc3e818b52db150df/chromium/third_party/ffmpeg/LICENSE.md"
+    }
+  ],
+  "scope": "All 121 distinct attribution pages in the Qt WebEngine 6.11.1 documentation index. Completeness for a specific binary has not been established.",
+  "documentation": {
+    "url": "https://download.qt.io/online/qtsdkrepository/all_os/extensions/qtwebengine/6111/src_doc_examples/extensions.qtwebengine.6111.doc/6.11.1-0-202605090527qtwebengine-documentation.tar.xz",
+    "sha256": "07519dbd663e1b857cedcbe382911dc6b73fedda0aae0f358cc147b11553a338",
+    "index": "qtwebengine/qtwebengine-licensing.html",
+    "index_rows": 123,
+    "distinct_notice_pages": 121,
+    "repeated_entries": [
+      "Lit",
+      "inspector protocol"
+    ],
+    "local_file": "THIRD_PARTY_NOTICES.txt",
+    "extraction": "Use the text of each pre block, decode HTML entities including nested escapes, remove the QDoc indentation column and trailing whitespace, and preserve index order. Use the last path component of each Qt reference to locate the source page under qtwebengine/ in the archive."
+  },
+  "source_archives": [
+    {
+      "url": "https://download.qt.io/archive/qt/6.11/6.11.1/submodules/qtwebengine-everywhere-src-6.11.1.tar.xz",
+      "sha256": "679c66ccc6c158fc215e9c58ef160331ecd29974232e345c05161889f8667083"
+    },
+    {
+      "url": "https://download.qt.io/archive/qt/6.11/6.11.1/submodules/qtwebchannel-everywhere-src-6.11.1.tar.xz",
+      "sha256": "69fbb50b71d6e6596c2d6863ee9a9c984a4d01378ee2b7b4163bb467a0158d82"
+    }
+  ],
+  "qt_webchannel": {
+    "resource": ":/qtwebchannel/qwebchannel.js",
+    "source": "https://github.com/qt/qtwebchannel/blob/v6.11.1/src/webchannel/qwebchannel.js",
+    "license_index": "../qt-license-sources.json"
+  }
 }

@@ -468,8 +468,13 @@
     },
     {
       "path": "QtWebEngine-6.11.1/sources.json",
-      "bytes": 630,
-      "sha256": "173aeb696c543d483c9f91d035083421e55d861eaac4fa677b049e2b84f23a3c"
+      "bytes": 2315,
+      "sha256": "a6af600aea605f995f9b17b71be17481c348ff79d71fa4ac4edbff59f2d68150"
+    },
+    {
+      "path": "QtWebEngine-6.11.1/THIRD_PARTY_NOTICES.txt",
+      "bytes": 723048,
+      "sha256": "4a60a484dc7b23a80c1288d1428c4be7180b78337efe45c2e4f2f6b7d2120a54"
     }
   ]
 }

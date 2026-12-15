@@ -9,7 +9,7 @@ import copy
 import threading
 from collections import deque
 from contextlib import contextmanager
-from .public_build import web_features_available
+from ..core.call_assets import calls_assets_available, shell_available
 from typing import Optional
 
 from shiboken6 import isValid
@@ -531,10 +531,12 @@ class MainWindow(ContactProfileMixin, QMainWindow):
 
     def _on_config_changed(self):
         self._notifications.clear()
+        self._close_stale_call()
         # Per-chat mute settings may arrive after the initial folder snapshot.
         if self._search_enabled:
             self._schedule_reload()
         self.chat_view.update_call_availability()
+        self._refresh_contact_profile_state()
         if self._settings_workspace is not None:
             self._settings_workspace.on_config_changed()
         self._poll_info_action_state()
@@ -605,7 +607,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             self._schedule_reload()
 
     def _on_state(self, state: ConnectionState) -> None:
+        self._close_stale_call(disconnected=state is not ConnectionState.CONNECTED)
         self.chat_view.update_call_availability()
+        self._refresh_contact_profile_state()
         if (self.chat_view._file_context is not None
                 and not self.chat_view.file_context_current(self.chat_view._file_context)):
             self.chat_view.close_file_scope()
@@ -2847,40 +2851,61 @@ class MainWindow(ContactProfileMixin, QMainWindow):
         focus = self.chat_list if protected else self.search
         focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
+    def _close_stale_call(self, *, disconnected=False):
+        window = self._call_window
+        if window is None:
+            return
+        if disconnected or not window.runtime.session_current():
+            window.close()
+
     def _open_call(self, chat, is_video=False):
-        if not web_features_available():
-            self.statusBar().showMessage('Звонки не включены в эту переносимую сборку MAXIM.', 7000)
+        if not shell_available():
+            self.statusBar().showMessage('Распакуйте весь архив MAXIM для звонков.', 7000)
             return
         if self._call_window is not None:
             self._call_window.show()
             self._call_window.raise_()
             return
+        runtime = window = None
         try:
             from ..core.call_backend import MaxCallBackend
             from ..core.call_runtime import CallRuntime
             from .call_window import CallWindow
             backend = MaxCallBackend(self.service)
             if not self.service.calls_available(chat):
+                self.statusBar().showMessage(self.service.call_unavailable_reason(chat), 7000)
+                return
+            if not calls_assets_available():
+                from .call_setup import show_call_setup
+                show_call_setup(self)
                 return
             config = backend.config()
-            runtime = CallRuntime(backend, is_authorized=backend.is_authorized)
+            peer = chat.peer_user_id
+            def current():
+                return (backend.is_authorized() and chat.peer_user_id == peer
+                        and self.service.calls_available(chat))
+            runtime = CallRuntime(backend, is_authorized=current)
             window = CallWindow(runtime, config, contact_id=chat.peer_user_id,
-                                title=chat.display, parent=self)
+                                title=chat.display, parent=self, prefer_video=is_video)
             runtime.setParent(window)
-            window.setWindowFlag(Qt.WindowType.Window, True)
+            if not current() or not self.isVisible():
+                window.close()
+                return
             self._call_window = window
             window.closure_unknown.connect(self._call_teardown_unknown)
             window.destroyed.connect(lambda _obj=None, owned=window: self._release_call_window(owned))
             window.show()
-            (window.video_call if is_video else window.audio_call).setFocus()
+            window.raise_()
+            window.setFocus()
         except Exception:
+            if window is not None:
+                window.close()
+            elif runtime is not None:
+                runtime.close()
             QMessageBox.information(self, 'Звонок MAX', 'Не удалось подготовить окно звонка.')
 
     def _on_incoming_call(self, notice):
         """Present an invitation only;137 does not establish an answered call."""
-        if not web_features_available():
-            self.statusBar().showMessage('Звонки не включены в эту переносимую сборку MAXIM.', 7000)
-            return
         checker = getattr(self.service, 'is_current_incoming_call', None)
         if not self._incoming_enabled or not self.isVisible() or not callable(checker):
             return
@@ -2890,6 +2915,9 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             from ..core.incoming_calls import IncomingCallNotice
             if (not isinstance(notice, IncomingCallNotice) or not checker(notice)
                     or notice.call_type not in {'AUDIO', 'VIDEO'}):
+                return
+            if not shell_available() or not calls_assets_available():
+                self.statusBar().showMessage('Входящий звонок MAX. Для приёма подключите звонки в разделе «Звонки».', 10000)
                 return
             if notice.session_context is not self._incoming_context:
                 self._incoming_context = notice.session_context
@@ -2911,16 +2939,17 @@ class MainWindow(ContactProfileMixin, QMainWindow):
             config = backend.config()  # local confirmed configuration, no158/auth/RPC
             runtime = CallRuntime(backend, is_authorized=lambda: backend.is_authorized() and checker(notice))
             title = 'Входящий видеозвонок MAX' if notice.call_type == 'VIDEO' else 'Входящий аудиозвонок MAX'
-            window = CallWindow(runtime, config, incoming=notice.sdk_payload(), title=title, parent=self)
+            window = CallWindow(runtime, config, incoming=notice.sdk_payload(),
+                                incoming_video=notice.call_type == 'VIDEO', title=title, parent=self)
             runtime.setParent(window)
             if not self._incoming_enabled or not self.isVisible() or not checker(notice):
                 window.close()
                 return
-            window.setWindowFlag(Qt.WindowType.Window, True)
             self._call_window = window
             window.closure_unknown.connect(self._call_teardown_unknown)
             window.destroyed.connect(lambda _obj=None, owned=window: self._release_call_window(owned))
             window.show()
+            window.raise_()
         except Exception:
             # A notice may contain vcp/TURN credentials: never format/log it.
             if window is not None:

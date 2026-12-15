@@ -335,8 +335,11 @@ def contact_unavailable_reasons(snapshot, *, busy=False):
                'Это действие недоступно для данного контакта.')
     membership = ('Сначала добавьте человека в контакты MAX кнопкой «Добавить в контакты».'
                   if snapshot.get('fresh') is True and snapshot.get('is_added') is False else waiting)
-    return {'call': 'Звонки в этой сборке пока не реализованы.',
-            'video': 'Видеозвонки в этой сборке пока не реализованы.',
+    reason = snapshot.get('call_unavailable_reason')
+    if not reason and snapshot.get('availability', {}).get('call') is True and (busy or snapshot.get('pending') is True):
+        reason = waiting
+    return {'call': reason or 'Звонки в этой сборке пока не реализованы.',
+            'video': reason or 'Видеозвонки в этой сборке пока не реализованы.',
             'edit': membership, 'delete': membership, 'hide_local': waiting,
             'block': waiting, 'unblock': waiting,
             'chat': waiting, 'mute': 'Настройка звука доступна в карточке открытого чата.',
@@ -356,8 +359,8 @@ def contact_menu_entries(snapshot, *, profile=False, busy=False, language='ru'):
     rows = [
         {'action': 'chat', 'label': 'Написать', 'icon': 'chats', 'write': False,
          'available': availability.get('chat') is True and not busy},
-        {'action': 'call', 'label': 'Позвонить', 'icon': 'phone', 'write': False, 'available': False},
-        {'action': 'video', 'label': 'Видеозвонок', 'icon': 'video', 'write': False, 'available': False},
+        {'action': 'call', 'label': 'Позвонить', 'icon': 'phone', 'write': False, 'available': available('call')},
+        {'action': 'video', 'label': 'Видеозвонок', 'icon': 'video', 'write': False, 'available': available('video')},
         {'action': 'unblock' if blocked else 'block',
          'label': 'Разблокировать' if blocked else 'Заблокировать', 'icon': 'block',
          'write': True, 'danger': not blocked, 'separator_before': True,
@@ -528,7 +531,8 @@ class ContactProfileMixin:
                                                           language=self.settings.ui_language),
                         tabs={}, availability={'edit': availability.get('edit') is True,
                           'chat': availability.get('chat') is True, 'more': True,
-                          'call': False, 'video': False, 'mute': False, 'find': False})
+                          'call': availability.get('call') is True, 'video': availability.get('video') is True,
+                          'mute': False, 'find': False})
         if status is not None or status_source is not None:
             snapshot['action_status'] = status if isinstance(status, str) else ''
             snapshot['action_status_source'] = status_source if isinstance(status_source, str) else None
@@ -644,6 +648,9 @@ class ContactProfileMixin:
         if action == 'chat':
             self._open_contact_chat(context)
             return
+        if action in ('call', 'video'):
+            self._open_contact_call(context, action)
+            return
         if action == 'edit':
             self._edit_contact_profile(context)
             return
@@ -664,6 +671,30 @@ class ContactProfileMixin:
             if not confirm_action(self, label, text) or not self._contact_current(context):
                 return
         self._start_contact_operation(action, context)
+
+    def _open_contact_call(self, context, action):
+        """Recheck the selected dialog on click. Never fall back to the visible chat."""
+        if not self._contact_current(context) or self._contact_job is not None:
+            return
+        expected = self._contact_snapshot.get('chat_id')
+        if not int64(expected):
+            return
+        try:
+            current = self.service.contact_snapshot(context)
+            if (not self._accept_contact_snapshot(current, context) or current.get('chat_id') != expected
+                    or current.get('pending') or current.get('blocked') or current.get('is_self')
+                    or current.get('availability', {}).get(action) is not True):
+                self._render_contact_profile()
+                return
+            chat = self.service.dialog_for_contact(context.contact_id)
+            if (not isinstance(chat, Chat) or not int64(chat.id) or chat.id != expected
+                    or chat.chat_type != 'DIALOG' or chat.is_channel or chat.is_group
+                    or not int64(chat.peer_user_id) or chat.peer_user_id != context.contact_id
+                    or self.service.calls_available(chat) is not True or not self._contact_current(context)):
+                return
+        except (AttributeError, ValueError):
+            return
+        self._open_call(chat, action == 'video')
 
     def _open_contact_chat(self, context):
         """Resolve or open the local empty dialog; never send or add a contact."""

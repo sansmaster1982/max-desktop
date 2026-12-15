@@ -132,6 +132,12 @@ class CallRuntime(QObject):
     def busy(self):
         return self._busy > 0
 
+    def session_current(self):
+        try:
+            return not self._closed and bool(self._authorized())
+        except Exception:
+            return False
+
     def cancel_start(self):
         """Cancel unsent work while permitting a bound, single final hangup."""
         with self._lock:
@@ -152,13 +158,13 @@ class CallRuntime(QObject):
     def arm_join(self, join_link, *, is_video=False):
         return self._arm({'mode': 'join', 'joinLink': _text(join_link, maximum=4096), 'isVideo': bool(is_video)})
 
-    def arm_incoming(self, conversation_id, vcp, *, accept=True):
+    def arm_incoming(self, conversation_id, vcp, *, accept=True, is_video=False):
         try:
             origins = _parameter_origins(vcp, incoming=True)
         except Exception:
             raise CallRuntimeError('Не подтверждены параметры входящего звонка.') from None
         result = self._arm({'mode': 'incoming', 'conversationId': _text(conversation_id, maximum=256),
-                            'vcp': _text(vcp), 'accept': bool(accept), 'isVideo': False})
+                            'vcp': _text(vcp), 'accept': bool(accept), 'isVideo': bool(accept and is_video)})
         self.origins.emit(origins)
         return result
 
@@ -317,7 +323,9 @@ class CallRuntime(QObject):
     @Slot(str, str)
     def report(self, name, metadata_json):
         # Renderer error messages/SDK objects can contain tokens and endpoints.
-        if self._closed or name not in {'ready', 'ringing', 'active', 'ended', 'error', 'permissions', 'device_change'}:
+        if self._closed or name not in {'ready', 'ringing', 'active', 'ended', 'error', 'permissions', 'device_change',
+                                       'stage_startup', 'stage_authorize', 'stage_call', 'stage_permissions', 'stage_media',
+                                       'audio_on', 'audio_off', 'video_on', 'video_off'}:
             return
         self.event.emit(name, '{}')
 

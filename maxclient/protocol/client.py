@@ -2496,7 +2496,7 @@ _FINDER_USER_RE = re.compile(r"User[,\s]+(\d+)")
 
 def _peer_from_finder_error(frame: "MaxFrame") -> Optional[int]:
     """Из ошибки SEND_MESSAGE not.found вида
-    'Key: common.finder, args: [User, 335225177,]' достать peer userId — сервер
+    'Key: common.finder, args: [User, <user_id>,]' достать peer userId — сервер
     так подсказывает, что chatId на самом деле 1:1-диалог.
 
     Срабатывает ТОЛЬКО на finder-промахе. Чужую ошибку (blocked/rate-limit и

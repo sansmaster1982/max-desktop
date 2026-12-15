@@ -2611,6 +2611,9 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             if not isinstance(raw['experiments'], dict):
                 raise ValueError('MAX вернул неподтверждённые эксперименты')
             supplied['experiments'] = {}
+            if 'p2p-calls-enabled' in raw['experiments']:
+                flag = raw['experiments']['p2p-calls-enabled']
+                supplied['experiments']['p2p-calls-enabled'] = flag if flag is None or type(flag) is bool else False
             for key in ('max-cname-length', 'max-description-length'):
                 if key in raw['experiments']:
                     value = raw['experiments'][key]
@@ -2726,15 +2729,28 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
 
     def calls_available(self, chat):
         """Local readiness only: this never fetches a call token or starts media."""
+        return not self.call_unavailable_reason(chat)
+
+    def call_unavailable_reason(self, chat):
+        """Offer a specific explanation without querying the network or touching devices."""
         from .call_backend import MaxCallBackend
+        from .call_assets import shell_available
         if (chat is None or chat.chat_type != 'DIALOG' or type(chat.peer_user_id) is not int
                 or chat.peer_user_id == self.my_id):
-            return False
+            return 'Звонок доступен в личном чате с другим человеком.'
+        if not shell_available():
+            return 'Панель звонков отсутствует. Распакуйте весь архив MAXIM.'
         try:
-            MaxCallBackend(self).config()
-            return True
+            from .call_runtime import CallRuntimeError
+            backend = MaxCallBackend(self)
+            if not backend.is_authorized():
+                return 'Для звонка нужно действующее подключение MAX в режиме WEB.'
+            backend.config()
+            return ''
+        except CallRuntimeError as exc:
+            return str(exc)
         except Exception:
-            return False
+            return 'Не удалось проверить доступность звонков MAX.'
 
     def get_folders(self, folder_sync: Optional[int] = None) -> dict:
         """Read list metadata and resolve missing ordered folder DTOs once.
@@ -3021,7 +3037,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 caller = self._server_contacts.get(notice.caller_id)
                 if isinstance(caller, dict) and _has_contact_flag(caller, 'BOT'):
                     return False
-            return (config.get('server', {}).get('p2p-calls-enabled') is True and
+            from .call_backend import p2p_calls_enabled
+            return (p2p_calls_enabled(config) and
                     notice.source_client is self.client and
                     getattr(self.client, 'authenticated_session', None) is context and
                     self.session.device_id == context.device_id and

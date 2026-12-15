@@ -11,15 +11,65 @@ import subprocess
 import sys
 
 
+CALL_SHELL = Path('maxclient/ui/calls_web')
+CALL_FILES = {'index.html', 'main.mjs', 'session.mjs'}
+PRIVATE_FILES = {'session.json', 'settings.json', 'device_id.txt', 'device_profile.json',
+                 'max_auth_token.txt', 'max_login_token.txt', '.env', 'cache.db-wal', 'cache.db-shm'}
+
+
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check_call_shell(root):
+    folder = root / CALL_SHELL
+    if (not folder.is_dir() or folder.resolve() != folder
+            or {p.name for p in folder.iterdir()} != CALL_FILES
+            or any(not p.is_file() or p.is_symlink() for p in folder.iterdir())):
+        raise SystemExit('Expected only the three MAXIM call shell resources')
+    return {name: sha(folder / name) for name in sorted(CALL_FILES)}
+
+
+def check_bundle(bundle, expected_shell):
+    internal = bundle / '_internal'
+    if check_call_shell(internal) != expected_shell:
+        raise SystemExit('Bundled call shell differs from source')
+    qt = internal / 'PySide6'
+    required = ('QtWebEngineCore.pyd', 'QtWebEngineWidgets.pyd', 'QtWebChannel.pyd',
+                'QtWebEngineProcess.exe', 'resources/qtwebengine_resources.pak',
+                'resources/icudtl.dat', 'resources/v8_context_snapshot.bin',
+                'translations/qtwebengine_locales/ru.pak')
+    for name in required:
+        if not (qt / name).is_file():
+            raise SystemExit(f'Missing Qt call runtime file: {name}')
+    dlls = {'qt6webenginecore.dll', 'qt6webenginewidgets.dll', 'qt6webchannel.dll'}
+    for path in bundle.rglob('*'):
+        rel = path.relative_to(bundle)
+        name = path.name.lower()
+        if (name in PRIVATE_FILES or name in {'vendor', '.local', 'direct_web'}
+                or path.stem.lower() in {'miniapp_window', 'dark_call_signal'}
+                or path.suffix.lower() in {'.db', '.sqlite', '.sqlite3', '.js', '.cjs'}
+                or (path.suffix.lower() == '.mjs' and path.parent != internal / CALL_SHELL)):
+            raise SystemExit(f'Unexpected file in portable build: {rel}')
+        if path.is_file():
+            dlls.discard(name)
+    if dlls:
+        raise SystemExit('Missing Qt call libraries: ' + ', '.join(sorted(dlls)))
 
 
 def source_manifest(source):
-    return {p.relative_to(source).as_posix(): sha(p) for p in source.rglob('*')
-        if p.is_file() and not any(part in {'.git', '.venv', '__pycache__', '.test-tmp', 'artifacts'}
-                                  for part in p.relative_to(source).parts)
-        and p.suffix != '.pyc'}
+    result = {}
+    for p in source.rglob('*'):
+        rel = p.relative_to(source)
+        if set(rel.parts) & {'.git', '.venv', '__pycache__', '.test-tmp', 'artifacts'}:
+            continue
+        if (p.name.lower() in PRIVATE_FILES | {'.local', 'vendor', 'direct_web', 'dark_call_signal.py'}
+                or p.suffix.lower() in {'.db', '.sqlite', '.sqlite3'}):
+            raise SystemExit('Use a clean public source tree without profiles, SDK or experimental calls')
+        if p.is_file() and p.suffix != '.pyc':
+            result[rel.as_posix()] = sha(p)
+    return result
 
 
 def main():
@@ -46,8 +96,7 @@ def main():
         if actual != expected:
             raise SystemExit(f'Pinned dependency mismatch: {name}')
         versions[name] = actual
-    if (source / 'maxclient/ui/calls_web').exists():
-        raise SystemExit('Third-party call SDK must be excluded')
+    call_shell = check_call_shell(source)
     allowed_assets = {'message.wav', *(f'pattern_{n}.svg' for n in
         ('space', 'feb23', 'mar8', 'nature', 'neon', 'moscow', 'lebedev'))}
     if {p.name for p in (source / 'maxclient/assets').iterdir()} != allowed_assets:
@@ -55,6 +104,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     source_hashes = source_manifest(source)
     env = os.environ.copy()
+    env.pop('MAXIM_CALLS_VENDOR_DIR', None)
     env['MAXIM_PUBLIC_SOURCE'] = str(source)
     env['PYINSTALLER_CONFIG_DIR'] = str(out / 'pyinstaller-cache')
     env['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -70,11 +120,6 @@ def main():
     if result.returncode:
         raise SystemExit(f'Build failed; see {out / "build.log"}')
     bundle = out / 'dist/MAXIM'
-    forbidden = [p.relative_to(bundle).as_posix() for p in bundle.rglob('*')
-                 if p.is_file() and any(token in p.name.lower()
-                    for token in ('webengine', 'webchannel', 'chromium', 'chrome_'))]
-    if forbidden:
-        raise SystemExit('Excluded browser components collected: ' + ', '.join(forbidden))
     if (source / 'third_party_licenses').is_dir():
         shutil.copytree(source / 'third_party_licenses', bundle / 'third_party_licenses')
     for name in ('README.md', 'ROADMAP.md', 'THIRD_PARTY_NOTICES.md', 'Qt_NOTICES.md',
@@ -88,6 +133,7 @@ def main():
         dest = bundle / resource
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / resource, dest)
+    check_bundle(bundle, call_shell)
     smoke = out / 'smoke'
     smoke.mkdir()
     for key in ('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'MAX_DESKTOP_DATA_DIR'):
@@ -115,7 +161,9 @@ def main():
         'selftestScope': 'isolated empty data; login UI, WebSocket import, offline QR, QtMultimedia, Dark Message file, chat, lock and unlock',
         'realLoginTested': False, 'networkGuard': 'Python audit hook; no native-network verification claim',
         'binarySigned': False, 'licenseReviewRequired': True, 'byteReproducibilityClaimed': False,
-        'webEngineBundled': False, 'miniappsAvailableInExecutable': False,
+        'webEngineBundled': True, 'webChannelBundled': True, 'miniappsAvailableInExecutable': False,
+        'callShellSha256': call_shell, 'callSdkBundled': False, 'callSdkRequiredExternally': True,
+        'realCallTestedByBuild': False,
         'optionalCryptoExcluded': ['OpenSSL'],
         'optionalDotNetExcluded': ['clr', 'pythonnet', 'clr_loader'],
         'exeSha256': sha(bundle / 'MAXIM.exe'), 'zipSha256': sha(archive), 'zipBytes': archive.stat().st_size,

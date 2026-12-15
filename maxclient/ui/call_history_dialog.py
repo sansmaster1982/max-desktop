@@ -26,10 +26,14 @@ class CallHistoryDialog(QDialog):
         layout.addWidget(self.status)
         self.calls = QListWidget()
         layout.addWidget(self.calls, 1)
-        note = QLabel('Аудио- и видеозвонки пока доступны в официальном приложении MAX.')
-        note.setWordWrap(True)
-        note.setObjectName('ChatSubtitle')
-        layout.addWidget(note)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        self.note.setObjectName('ChatSubtitle')
+        layout.addWidget(self.note)
+        self.setup = QPushButton('Подключить звонки')
+        self.setup.clicked.connect(self._setup)
+        layout.addWidget(self.setup)
+        self._update_setup()
         buttons = QHBoxLayout()
         self.refresh_button = QPushButton('Обновить')
         self.refresh_button.clicked.connect(self.refresh)
@@ -40,6 +44,18 @@ class CallHistoryDialog(QDialog):
         buttons.addWidget(close)
         layout.addLayout(buttons)
         QTimer.singleShot(0, self.refresh)
+
+    def _update_setup(self):
+        from ..core.call_assets import calls_assets_available
+        ready = calls_assets_available()
+        self.setup.setVisible(not ready)
+        self.note.setText('Для звонка откройте личный чат и нажмите трубку или камеру.'
+                          if ready else 'Чтобы звонить и принимать вызовы, подключите модуль MAX.')
+
+    def _setup(self):
+        from .call_setup import show_call_setup
+        show_call_setup(self)
+        self._update_setup()
 
     def refresh(self):
         if self._closed or self._busy:

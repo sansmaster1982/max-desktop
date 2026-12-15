@@ -8,6 +8,9 @@
 *.db
 *.db-wal
 *.db-shm
+maxclient/ui/calls_web/vendor/
+.test-tmp/
+tests/
 *.log
 .env
 .env.*
