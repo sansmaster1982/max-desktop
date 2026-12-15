@@ -47,9 +47,34 @@ function attach({stream, local, peer}) {
     }
   });
 }
-new QWebChannel(qt.webChannelTransport, channel => {
-  bridge = channel.objects.calls;
-  bridge.reply.connect((id, raw) => {
+{
+  const native = window.chrome.webview;
+  bridge = {
+    rpc(id, op, payload, generation) {
+      native.postMessage({type:'rpc',id,op,payload,generation});
+    },
+    report(name) { native.postMessage({type:'report',name}); }
+  };
+  native.addEventListener('message', ({data}) => {
+    if (data?.type === 'command') {
+      const methods = ['launch','audio','video','stopTracks','hangup'];
+      if (methods.includes(data.method) && Array.isArray(data.args)) {
+        window.callsUI[data.method](...data.args);
+      }
+      return;
+    }
+    if (data?.type === 'check' && !generation && !finished) {
+      import('./vendor/C5-Rnmn1.js').then(sdk => {
+        const methods = ['init','authorize','callTo','acceptCall','declineCall','hangup',
+                         'processPush','toggleLocalAudio','toggleLocalVideo'];
+        const ok = methods.every(key => typeof sdk[key] === 'function') &&
+          !!sdk.MediaOption && 'AUDIO' in sdk.MediaOption && 'VIDEO' in sdk.MediaOption;
+        native.postMessage({type:'checked',ok});
+      }).catch(() => native.postMessage({type:'checked',ok:false}));
+      return;
+    }
+    if (data?.type !== 'reply') return;
+    const {id, raw} = data;
     const item = pending.get(id); if (!item) return; pending.delete(id);
     try { const data = JSON.parse(raw); data.ok ? item.resolve(data.result) : item.reject(new Error('call-rpc-failed')); }
     catch { item.reject(new Error('invalid-call-response')); }
@@ -78,5 +103,5 @@ new QWebChannel(qt.webChannelTransport, channel => {
     stopTracks() { mediaStopped = true; session?.stopTracks(); }
   };
   bridge.report('ready', '{}');
-});
+}
 window.addEventListener('pagehide', dispose);

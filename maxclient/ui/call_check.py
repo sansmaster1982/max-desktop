@@ -3,9 +3,9 @@ import os
 
 
 def check_calls():
-    os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-    os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = '--disable-gpu --disable-background-networking --mute-audio'
-    from PySide6.QtCore import QTimer
+    # WebView2 requires a real HWND. No window is displayed on the desktop.
+    os.environ['QT_QPA_PLATFORM'] = 'windows'
+    from PySide6.QtCore import QTimer, Qt
     from PySide6.QtWidgets import QApplication, QMainWindow
     from ..core.call_assets import calls_assets_available, shell_available
     from ..core.call_runtime import CallRuntime, CallConfig
@@ -22,52 +22,36 @@ def check_calls():
     app = QApplication(['maxim-offline-calls'])
     app.setQuitOnLastWindowClosed(False)
     host = QMainWindow()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     host.resize(940, 600)
     host.show()
     runtime = CallRuntime(Offline(), is_authorized=lambda: False)
     panel = CallWindow(runtime, CallConfig('test', 'https://rtc.invalid', 'test'),
-                       contact_id=77, title='MAXIM', parent=host)
+                       contact_id=77, title='MAXIM', parent=host, check=True)
     runtime.setParent(panel)
-    panel.page.setAudioMuted(True)
-    panel.page.permissionRequested.connect(lambda request: request.deny())
-    timer = QTimer(app)
     done = False
 
     def finish(value):
         nonlocal done
-        if done or value not in ('ok', 'failed'):
+        if done:
             return
         done = True
-        timer.stop()
-        valid = (value == 'ok' and not panel.gate.armed and not runtime._used
+        valid = (value and panel.gate is not None and not panel.gate.armed and not runtime._used
                  and not runtime._token_requests and all(
                      c.isEnabled() and c.isVisible() and host.childAt(c.mapTo(host, c.rect().center())) is c
                      for c in (panel.audio_call, panel.video_call, panel.back)))
         panel.close()
         host.close()
-        QTimer.singleShot(150, lambda: app.exit(0 if valid else 1))
+        QTimer.singleShot(1500, lambda: app.exit(0 if valid else 1))
 
     def ready(event, _):
-        if event != 'ready':
-            return
-        panel.page.runJavaScript("""
-          const probe = document.createElement('script');
-          probe.type = 'module';
-          probe.textContent = `
-            import(new URL('./vendor/C5-Rnmn1.js', location.href).href).then(sdk => {
-              const required = ['init','authorize','callTo','acceptCall','declineCall','hangup',
-                                'processPush','toggleLocalAudio','toggleLocalVideo'];
-              window.probeResult = required.every(k => typeof sdk[k] === 'function') &&
-                sdk.MediaOption && 'AUDIO' in sdk.MediaOption && 'VIDEO' in sdk.MediaOption
-                ? 'ok' : 'failed';
-            }).catch(() => {window.probeResult = 'failed'});
-          `;
-          document.head.appendChild(probe);
-        """)
-        timer.start(100)
+        if event == 'ready' and panel.gate is not None:
+            panel.gate.post(dict(type='check'))
 
-    timer.timeout.connect(lambda: panel.page.runJavaScript('window.probeResult || ""', 0, finish))
+    panel.checked.connect(finish)
+    if panel.gate is not None:
+        panel.gate.failed.connect(lambda _: finish(False))
     runtime.event.connect(ready)
     panel.show()
-    QTimer.singleShot(15000, lambda: finish('failed'))
+    QTimer.singleShot(20000, lambda: finish(False))
     return app.exec()

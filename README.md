@@ -1,14 +1,16 @@
-# MAXIM 1.3.0 Beta 2
+# MAXIM 1.3.0 Beta 3 для Windows x64
 
 <img src="maxclient/resources/maxim_icon.png" width="80" height="80" alt="Знак MAXIM">
 
-Неофициальный клиент MAX для Windows на Python и PySide6. В **Beta 2** появились личные аудио- и видеозвонки через MAX. Можно позвонить собеседнику в официальное приложение или принять входящий вызов в MAXIM.
+Неофициальный клиент MAX для Windows на Python и PySide6. Поддерживает личные аудио- и видеозвонки через MAX, а также шифрование сообщений и файлов с помощью Dark Message.
 
-**[Скачать MAXIM 1.3.0 Beta 2 для Windows x64](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.2/MAXIM-1.3.0-beta.2-windows-x64.zip)**
+**[Скачать MAXIM для Windows x64 (ZIP, 69,5 МБ)](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.zip)** · [7z, 48,2 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.7z) · [Исходники](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/SHA256SUMS.txt)
 
-[Исходники Python](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.2/MAXIM-1.3.0-beta.2-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.2/SHA256SUMS.txt) · [Страница беты](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.3.0-beta.2) · [Стабильная 1.2.0](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.2.0)
+**Сократили размер сборки для Windows на 65%.** ZIP весит 69,5 МБ вместо 197,4 МБ. После распаковки MAXIM занимает 163,6 МБ вместо 470,7 МБ.
 
-Это предварительный выпуск. Распакуйте ZIP целиком и запустите `MAXIM\MAXIM.exe`. Оставьте рядом папку `_internal`. Устанавливать Python для запуска EXE не нужно.
+Для аудио- и видеозвонков MAXIM теперь использует системный Microsoft Edge WebView2. Отдельную копию Chromium убрали из архива. Если WebView2 на компьютере нет, [установите Evergreen Runtime для Windows x64 с сайта Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download). Для переписки он не нужен.
+
+Это предварительная версия. Распакуйте ZIP или 7z целиком и запустите `MAXIM\MAXIM.exe`. Оставьте рядом папку `_internal`. Устанавливать Python для запуска EXE не нужно.
 
 [Как запустить](#как-запустить) · [Как позвонить](#как-позвонить) · [Dark Message](#как-включить-dark-message-для-чата-или-группы) · [Что изменилось](RELEASE_NOTES.md) · [Дорожная карта](ROADMAP.md) · [Сообщить об ошибке](https://github.com/sansmaster1982/max-desktop/issues)
 
@@ -44,14 +46,14 @@ Dark Message для телефона · [Android в RuStore](https://www.rustore
 ### Готовая программа для Windows
 
 1. Сохраните нужные черновики, дождитесь отправки файлов и закройте предыдущую версию. Выходить из аккаунта не нужно.
-2. Распакуйте архив `MAXIM-1.3.0-beta.2-windows-x64.zip` целиком в новую папку, например в `C:\Apps`.
+2. Распакуйте архив Beta 3 в формате ZIP или 7z целиком в новую папку, например в `C:\Apps`.
 3. Откройте `MAXIM\MAXIM.exe`. Оставьте рядом папку `_internal`. Python для этой версии не требуется.
 
-В папке `MAXIM-Windows` на GitHub теперь лежит ссылка на полный ZIP. Одна из библиотек для звонков весит больше 100 МБ, поэтому готовая сборка доступна в разделе Releases.
+Запускайте только одну версию MAXIM одновременно. Beta 2 и Beta 3 используют один профиль Windows.
 
 ### Запуск из Python
 
-Понадобятся Windows x64 и Python 3.11. Распакуйте архив `MAXIM-1.3.0-beta.2-source.zip` или скачайте исходники из репозитория. Откройте PowerShell в папке с `run.py` и `requirements.txt`.
+Понадобятся Windows x64 и Python 3.11. Распакуйте архив исходников Beta 3. Откройте PowerShell в папке с `run.py` и `requirements.txt`.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -59,7 +61,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe run.py
 ```
 
-Как собрать EXE самостоятельно, описано в [BUILDING.md](BUILDING.md).
+Для звонков из Python один раз [соберите модуль WebView2](BUILDING.md). Там же описана сборка EXE.
 
 ## Скриншоты
 
@@ -117,7 +119,7 @@ py -3.11 -m venv .venv
 
 В реальных звонках из MAXIM в MAX участник теста подтвердил, что слышит звук и видит видео. Качество связи с другими камерами, гарнитурами и в разных сетях ещё проверяем.
 
-Dark Message поддерживает текст и документы до 64 МиБ. Доступность остальных действий зависит от типа чата, прав и ответа сервера. EXE не подписан. В сборку включены Qt WebEngine и Qt WebChannel для звонков. Мини-приложения в EXE отключены. [Подробный план](ROADMAP.md).
+Dark Message поддерживает текст и документы до 64 МиБ. Доступность остальных действий зависит от типа чата, прав и ответа сервера. EXE не подписан. Для звонков нужен системный WebView2. Мини-приложения в EXE отключены. [Подробный план](ROADMAP.md).
 
 ## Приватность
 

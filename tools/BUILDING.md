@@ -1,6 +1,6 @@
 # Building the public Windows variant
 
-Build MAXIM 1.3.0-beta.2 from the clean public checkout. It already includes
+Build MAXIM 1.3.0 Beta 3 from its own clean checkout. Prepare the pinned WebView2 SDK as described in [BUILDING.md](../BUILDING.md). It already includes
 the replacement SVG patterns and notification WAV. Keep personal profiles,
 the external call SDK and experimental call code outside the checkout.
 
@@ -19,8 +19,7 @@ adjacent `_internal` directory and DLLs. Extract the whole ZIP before running.
 
 ## Ordinary MAX calls
 
-The portable application includes Qt WebEngine, its Chromium helper and
-Qt WebChannel for the call window. Mini-apps remain disabled. The only files
+The call panel uses the system WebView2 Runtime. The build compiles the x64 .NET Framework helper and packages two pinned Microsoft SDK DLLs. Mini-apps remain disabled. The only files
 packaged from `maxclient/ui/calls_web` are `index.html`, `main.mjs` and
 `session.mjs`. The build checks their hashes and verifies that required Qt
 runtime files are present. It rejects additional call resources, standalone
@@ -47,7 +46,7 @@ wheelhouse, record SHA-256, and use
 `pip --no-index --require-hashes` with that platform-specific lock.
 
 Before publishing a ZIP, review `third_party_licenses/`, the root third-party
-notice and Qt/Chromium/FFmpeg source/notice obligations for the exact collected
+notice and Qt/WebView2/FFmpeg source/notice obligations for the exact collected
 DLLs. Existing license files alone do not establish complete compliance.
 
 For Windows CI, use `windows-2022` and Python 3.11.9. Install the lock, run

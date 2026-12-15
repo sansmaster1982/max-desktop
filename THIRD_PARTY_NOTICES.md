@@ -1,6 +1,6 @@
 # Компоненты и происхождение MAXIM
 
-В MAXIM `1.3.0-beta.2` для звонков используются Qt WebEngine (Chromium) и Qt WebChannel. Для поддержки формата [Dark Message v1](https://github.com/sansmaster1982/dark-message) используются cryptography, cffi и pycparser. Для чтения QR используется zxing-cpp 3.2.2 ([Apache-2.0](third_party_licenses/python-packages/zxing-cpp/LICENSE)). Лицензии находятся в соответствующих подкаталогах `third_party_licenses/python-packages`.
+MAXIM 1.3.0 Beta 3 использует системный WebView2. В архив входят Microsoft.Web.WebView2.Core.dll и WebView2Loader.dll из [Microsoft.Web.WebView2 1.0.4314.35](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35). См. [лицензию](third_party_licenses/WebView2/LICENSE.txt) и [уведомления](third_party_licenses/WebView2/NOTICE.txt). Для поддержки формата [Dark Message v1](https://github.com/sansmaster1982/dark-message) используются cryptography, cffi и pycparser. Для чтения QR используется zxing-cpp 3.2.2 ([Apache-2.0](third_party_licenses/python-packages/zxing-cpp/LICENSE)). Лицензии находятся в соответствующих подкаталогах `third_party_licenses/python-packages`.
 
 ## Модули звонков MAX
 
@@ -25,9 +25,9 @@
 
 ## Библиотеки в Windows-сборке
 
-Сборка использует Python, PySide6/Qt, shiboken6, msgpack, websocket-client, qrcode, requests и их зависимости, zstandard, а также компоненты, которые включает упаковщик PyInstaller. Точные версии фиксируются в файле зависимостей сборки и её отчёте. PyInstaller не меняет лицензии включённых библиотек. В переносимой сборке Qt WebEngine и Qt WebChannel обеспечивают работу панели звонка. Мини-приложения в EXE отключены.
+Сборка использует Python, PySide6/Qt, shiboken6, msgpack, websocket-client, qrcode, requests и их зависимости, zstandard, а также компоненты, которые включает упаковщик PyInstaller. Точные версии фиксируются в файле зависимостей сборки и её отчёте. PyInstaller не меняет лицензии включённых библиотек. Мини-приложения в EXE отключены.
 
-Тексты лицензий и дополнительные сведения находятся в каталоге [third_party_licenses](third_party_licenses/). Сведения о Qt, WebEngine, Chromium, мультимедиа и источниках соответствующей версии приведены в [Qt_NOTICES.md](Qt_NOTICES.md). Исходная лицензия каждой библиотеки имеет приоритет над общим описанием здесь.
+Тексты лицензий и дополнительные сведения находятся в каталоге [third_party_licenses](third_party_licenses/). Сведения о Qt, WebView2, мультимедиа и источниках соответствующей версии приведены в [Qt_NOTICES.md](Qt_NOTICES.md). Исходная лицензия каждой библиотеки имеет приоритет над общим описанием здесь.
 
 Qt/PySide6 имеет варианты лицензирования, включая LGPL. Публичная сборка должна содержать соответствующие уведомления и сохранять возможность замены динамически подключённых библиотек совместимыми версиями. Поэтому Windows-пакет выпускается как переносимая папка с `MAXIM.exe` и библиотеками. Не запрещается обратная разработка в объёме, необходимом для отладки изменений библиотек, распространяемых по LGPL.
 

@@ -18,25 +18,9 @@ The portable build is intended to retain the Qt Core/Gui/Widgets/Network, Multim
 - [`FFmpeg-Qt-6.11.1`](third_party_licenses/FFmpeg-Qt-6.11.1) contains the original Qt Multimedia FFmpeg attribution and eight accompanying license texts. The pinned Qt source identifies **FFmpeg 7.1.3**, plus its libjpeg, zlib and Boost attributions. The record describes the upstream Qt online-installer FFmpeg configuration; it does not independently prove the configure options of every DLL in a Python wheel. [Exact upstream record](https://github.com/qt/qtmultimedia/blob/v6.11.1/src/3rdparty/ffmpeg/qt_attribution.json).
 - See the sources for [QtBase v6.11.1](https://github.com/qt/qtbase/tree/v6.11.1), [QtMultimedia v6.11.1](https://github.com/qt/qtmultimedia/tree/v6.11.1), [QtSvg v6.11.1](https://github.com/qt/qtsvg/tree/v6.11.1) and [FFmpeg n7.1.3](https://github.com/FFmpeg/FFmpeg/tree/n7.1.3), along with the [Qt FFmpeg build instructions](https://doc.qt.io/qt-6.11/qtmultimedia-building-ffmpeg.html).
 
-## Qt WebEngine and Chromium
+## WebView2 for calls
 
-The call window uses Qt WebEngine Core, Qt WebEngine Widgets, the Qt WebEngine process and its resources. The development installation reports Qt WebEngine **6.11.1** and Chromium **140.0.7339.225**. The [Qt WebEngine licensing guide](https://doc.qt.io/qt-6.11/qtwebengine-licensing.html) describes how the Qt terms and the licenses of components incorporated into Chromium apply together.
-
-The [offline Chromium notices](third_party_licenses/QtWebEngine-6.11.1/THIRD_PARTY_NOTICES.txt) contain the full attribution blocks from all **121 distinct pages** in the [Qt WebEngine 6.11.1 documentation archive](https://download.qt.io/online/qtsdkrepository/all_os/extensions/qtwebengine/6111/src_doc_examples/extensions.qtwebengine.6111.doc/6.11.1-0-202605090527qtwebengine-documentation.tar.xz). The archive's 123 index rows repeat Lit and inspector protocol. Each appears once in the text file. Each entry gives the Qt license label, the source page reference and the project URL where supplied. The file preserves the notice text with HTML entities decoded and layout whitespace normalized.
-
-The separate [Chromium license](third_party_licenses/QtWebEngine-6.11.1/CHROMIUM_LICENSE.txt) and [Chromium FFmpeg license information](third_party_licenses/QtWebEngine-6.11.1/FFMPEG_LICENSE.md) come from the [Chromium revision used by Qt WebEngine v6.11.1](https://github.com/qt/qtwebengine-chromium/tree/58c11ad487f8a237cf0ac71cc3e818b52db150df). The [source record](third_party_licenses/QtWebEngine-6.11.1/sources.json) gives the archive URLs and SHA-256 checksums, including those for the [Qt WebEngine 6.11.1 source](https://download.qt.io/archive/qt/6.11/6.11.1/submodules/qtwebengine-everywhere-src-6.11.1.tar.xz.mirrorlist) and [Qt WebChannel 6.11.1 source](https://download.qt.io/archive/qt/6.11/6.11.1/submodules/qtwebchannel-everywhere-src-6.11.1.tar.xz.mirrorlist).
-
-## Qt WebChannel
-
-The call window reads [qwebchannel.js](https://github.com/qt/qtwebchannel/blob/v6.11.1/src/webchannel/qwebchannel.js) from Qt's embedded resource `:/qtwebchannel/qwebchannel.js`. The script carries the following copyright and license information.
-
-```text
-Copyright (C) 2016 The Qt Company Ltd.
-Copyright (C) 2016 Klarälvdalens Datakonsult AB, a KDAB Group company, info@kdab.com, author Milian Wolff <milian.wolff@kdab.com>
-SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-```
-
-The [Qt license index](third_party_licenses/qt-license-sources.json) maps the Qt WebChannel license files to their local copies. See also the [Qt WebChannel module documentation](https://doc.qt.io/qt-6.11/qtwebchannel-index.html).
+MAXIM uses the system Microsoft Edge WebView2 Runtime. No Qt WebEngine, Qt WebChannel, QML or Quick binaries ship in this build. The old notice files are retained for reference. The SDK loader and managed assembly are covered by [the WebView2 license](third_party_licenses/WebView2/LICENSE.txt) and [third-party notices](third_party_licenses/WebView2/NOTICE.txt).
 
 ## Distribution boundaries still requiring review
 

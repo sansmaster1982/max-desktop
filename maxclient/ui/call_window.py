@@ -2,17 +2,14 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 import threading
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEvent, QFile, QIODevice, QTimer, QUrl, Qt, Signal, Slot
-from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings, QWebEngineUrlRequestInterceptor
-from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtCore import QEvent, QTimer, Qt, Signal, Slot
+from .call_host import CallHost, CallView
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget, QStackedWidget
 
-from ..core.call_runtime import CallConfig, CallRuntime, CallRuntimeError, _origin
+from ..core.call_runtime import CallConfig, CallRuntime, CallRuntimeError
 
 
 from ..core.call_assets import ASSETS, VENDOR, calls_assets_available, read_call_assets
@@ -34,14 +31,11 @@ class _AssetsServer:
         if not calls_assets_available():
             raise CallRuntimeError('Звонки не включены в публичную сборку MAXIM.')
         contents = read_call_assets()
-        channel_script = QFile(':/qtwebchannel/qwebchannel.js')
-        if not channel_script.open(QIODevice.OpenModeFlag.ReadOnly):
-            raise CallRuntimeError('Не удалось загрузить канал окна звонков.')
-        contents['qtwebchannel.js'] = bytes(channel_script.readAll())
-        channel_script.close()
-
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.headers.get('Host') != '127.0.0.1:' + str(self.server.server_port):
+                    self.send_error(403)
+                    return
                 name = urlsplit(self.path).path.lstrip('/') or 'index.html'
                 data = contents.get(name)
                 if data is None:
@@ -52,6 +46,12 @@ class _AssetsServer:
                 self.send_header('Content-Length', str(len(data)))
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Content-Security-Policy',
+                    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; "
+                    "media-src blob: 'self'; worker-src blob: 'self'; img-src 'self' data: blob:; "
+                    "connect-src 'self' https: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -65,50 +65,13 @@ class _AssetsServer:
         threading.Thread(target=self.server.serve_forever, name='max-call-assets', daemon=True).start()
 
     def close(self):
+        if self.server is None:
+            return
+        owned, self.server = self.server, None
         def stop(server):
             server.shutdown()
             server.server_close()
-        threading.Thread(target=stop, args=(self.server,), daemon=True).start()
-
-
-class _NetworkGate(QWebEngineUrlRequestInterceptor):
-    def __init__(self, origin, api_origin=None, parent=None):
-        super().__init__(parent)
-        self.origin, self.armed = origin, False
-        self._allowed = {_origin(api_origin)} if api_origin else set()
-
-    @Slot(object)
-    def allow_origins(self, origins):
-        # Called only by Python from confirmed RPC ACKs/137, not exposed to JS.
-        self._allowed = self._allowed | {_origin(value) for value in origins}
-
-    def interceptRequest(self, info):
-        url = info.requestUrl()
-        local = url.toString().startswith(self.origin + '/')
-        bootstrap = url.scheme() == 'qrc' and url.path() == '/qtwebchannel/qwebchannel.js'
-        media = url.scheme() in {'blob', 'data'}
-        try:
-            remote_origin = _origin(url.toString())
-        except CallRuntimeError:
-            remote_origin = None
-        remote = self.armed and remote_origin in self._allowed
-        info.block(not (local or bootstrap or media or remote))
-
-
-class _Page(QWebEnginePage):
-    def __init__(self, profile, origin, parent=None):
-        super().__init__(profile, parent)
-        self.origin = origin
-
-    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
-        return url.toString().startswith(self.origin + '/')
-
-    def javaScriptConsoleMessage(self, level, message, line, source):
-        # SDK errors/debug packets may contain ephemeral credentials.
-        pass
-
-    def createWindow(self, kind):
-        return None
+        threading.Thread(target=stop, args=(owned,), daemon=True).start()
 
 
 class CallWindow(QWidget):
@@ -118,6 +81,7 @@ class CallWindow(QWidget):
     and join_link are supplied by host UI, never accepted from JavaScript.
     """
     closure_unknown = Signal(str)
+    checked = Signal(bool)
     _STAGES = {
         'stage_startup': ('Подготовка связи…', 'Не удалось запустить модуль звонков.'),
         'stage_authorize': ('Авторизация звонка в MAX…', 'Не удалось авторизовать звонок в MAX.'),
@@ -128,7 +92,7 @@ class CallWindow(QWidget):
 
     def __init__(self, runtime: CallRuntime, config: CallConfig, *, contact_id=None,
                  incoming=None, incoming_video=False, join_link=None, title='Звонок MAX', parent=None,
-                 prefer_video=False):
+                 prefer_video=False, check=False):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.runtime, self.config = runtime, config
@@ -150,8 +114,8 @@ class CallWindow(QWidget):
         self._teardown_timer.setInterval(5000)
         self._teardown_timer.timeout.connect(self._teardown_timeout)
         self.setWindowTitle(title)
-        # Keep the controls inside the main client area. A separate native
-        # window created after WebEngine initialization could land off-screen.
+        # Keep the controls inside the main client area, above and below
+        # the native child window used for WebView2 video.
         if parent is not None:
             self.setGeometry(parent.rect())
             parent.installEventFilter(self)
@@ -207,7 +171,7 @@ class CallWindow(QWidget):
         preview.addWidget(person)
         preview.addStretch()
         self.panel.addWidget(cover)
-        self.view = QWebEngineView(self)
+        self.view = CallView(self.panel)
         self.panel.addWidget(self.view)
         layout.addWidget(self.panel, 1)
         self.status = QLabel('Подготовка окна звонка…')
@@ -245,7 +209,8 @@ class CallWindow(QWidget):
         self.runtime.event.connect(self._event)
         self.runtime.failure.connect(self._failure)
         self.runtime.idle.connect(self._maybe_close)
-        self._server = None
+        self.gate = self._server = None
+        self._check = check
         if not calls_assets_available():
             self.status.setText('Откройте раздел «Звонки» и подключите модуль MAX.')
             return
@@ -256,20 +221,41 @@ class CallWindow(QWidget):
             self._server = None
             self.status.setText('Конфигурация или модуль звонков ещё не готовы.')
             return
-        self.profile = QWebEngineProfile(self)  # off-the-record; no shared browser credentials
-        self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
-        self.profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
-        self.gate = _NetworkGate(self._server.origin, self.config.api_base_url, self.profile)
+        try:
+            self.gate = CallHost(self.view, self._server.url, self.config.api_base_url, check)
+        except Exception:
+            self._server.close()
+            self._server = None
+            self.status.setText('Не удалось подготовить окно WebView2. Проверьте файлы MAXIM и папку временных файлов.')
+            return
         self.runtime.origins.connect(self.gate.allow_origins)
-        self.profile.setUrlRequestInterceptor(self.gate)
-        self.page = _Page(self.profile, self._server.origin, self.view)
-        self.channel = QWebChannel(self.page)
-        self.channel.registerObject('calls', runtime)
-        self.page.setWebChannel(self.channel)
-        self.page.featurePermissionRequested.connect(self._permission)
-        self.view.setPage(self.page)
-        self.page.renderProcessTerminated.connect(self._renderer_lost)
-        self.view.setUrl(QUrl(self._server.url))
+        self.runtime.reply.connect(self.gate.reply)
+        self.gate.message.connect(self._message)
+        self.gate.permission.connect(self._permission)
+        self.gate.failed.connect(self._renderer_lost)
+        self.destroyed.connect(self._server.close)
+        QTimer.singleShot(18000, self, self._startup_timeout)
+
+    def _startup_timeout(self):
+        if not self._ready and not self._finished and self._server:
+            self._renderer_lost('timeout')
+
+    @Slot(dict)
+    def _message(self, data):
+        if self._finished or self._server is None:
+            return
+        kind = data.get('type')
+        if kind == 'checked' and self._check:
+            self.checked.emit(data.get('ok') is True)
+        elif kind == 'report' and isinstance(data.get('name'), str):
+            name = data['name']
+            if self._started or name in ('ready', 'error'):
+                self.runtime.report(name, '{}')
+        elif kind == 'rpc' and self._started and self.gate.armed and not self._check:
+            ident, op, payload, generation = (data.get(k) for k in ('id', 'op', 'payload', 'generation'))
+            if (all(isinstance(v, str) for v in (ident, op, payload)) and len(op) <= 64
+                    and type(generation) is int and 0 < generation < 2**31):
+                self.runtime.rpc(ident, op, payload, generation)
 
     def eventFilter(self, watched, event):
         if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
@@ -282,10 +268,18 @@ class CallWindow(QWidget):
             return
         super().keyPressEvent(event)
 
-    def _renderer_lost(self, *_):
+    @Slot(str)
+    def _renderer_lost(self, reason):
         if self._server is None or self._finished:
             return
-        self._failure_message = 'Окно связи перестало отвечать. Завершение на стороне MAX не подтверждено.'
+        if self._started:
+            self._failure_message = 'Окно связи перестало отвечать. Завершение на стороне MAX не подтверждено.'
+        elif reason == 'runtime':
+            self._failure_message = 'Для звонков установите Microsoft Edge WebView2 Runtime и повторите попытку.'
+        elif reason == 'startup':
+            self._failure_message = 'Не найден модуль звонков. Распакуйте весь архив MAXIM.'
+        else:
+            self._failure_message = 'Не удалось открыть окно связи. Проверьте установку Microsoft Edge WebView2 Runtime.'
         self._event('error', '{}')
 
     def _tick(self):
@@ -296,11 +290,11 @@ class CallWindow(QWidget):
         self.status.setText(f'Разговор · {self._seconds // 60:02d}:{self._seconds % 60:02d}')
 
     def _js(self, method, *args):
-        encoded = ','.join(json.dumps(arg, ensure_ascii=True) for arg in args)
-        self.page.runJavaScript(f'window.callsUI && window.callsUI.{method}({encoded})')
+        if self.gate is not None:
+            self.gate.post(dict(type='command', method=method, args=args))
 
     def _start(self, is_video, *, accept=True):
-        if not self._ready or self._started:
+        if not self._ready or self._started or self._finished or self._check:
             return
         try:
             if self.incoming:
@@ -315,9 +309,6 @@ class CallWindow(QWidget):
             return
         self._started = True
         self._declining = not accept
-        if accept:
-            # The user has explicitly started/accepted the call in the Qt toolbar.
-            self.page.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
         self._video = bool(is_video)
         self.gate.armed = True
         self.audio_call.setEnabled(False)
@@ -390,6 +381,8 @@ class CallWindow(QWidget):
             fallback = self._STAGES.get(self._stage, ('', 'Операция звонка не подтверждена.'))[1]
             self.status.setText('Звонок завершён.' if name == 'ended' else self._failure_message or fallback)
             self._js('stopTracks')
+            self.gate.shutdown()
+            self.gate = None
             for button in (self.mic, self.camera, self.hangup, self.decline, self.audio_call, self.video_call):
                 button.setEnabled(False)
             if not self.runtime.busy:
@@ -397,20 +390,18 @@ class CallWindow(QWidget):
             if self._closing:
                 self.close()
 
-    def _permission(self, origin, feature):
-        allowed = {QWebEnginePage.Feature.MediaAudioCapture: 'микрофон'}
+    @Slot(int, str)
+    def _permission(self, ident, feature):
+        allowed = {'microphone': 'микрофон'}
         if self._video or self._camera_pending:
-            allowed.update({QWebEnginePage.Feature.MediaVideoCapture: 'камеру',
-                            QWebEnginePage.Feature.MediaAudioVideoCapture: 'микрофон и камеру'})
+            allowed['camera'] = 'камеру'
         permit = False
-        if (self._started and not (self._finished or self._ending or self._declining) and feature in allowed
-                and self.runtime.session_current()
-                and origin.toString().rstrip('/') == self._server.origin):
+        if (self._started and not (self._finished or self._ending or self._declining or self._check)
+                and feature in allowed and self.runtime.session_current()):
             permit = _ask_media(self, allowed[feature])
-            if self._server is None or self._finished or self._ending or not self.runtime.session_current():
-                return
-        policy = QWebEnginePage.PermissionPolicy.PermissionGrantedByUser if permit else QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
-        self.page.setFeaturePermission(origin, feature, policy)
+        if self.gate is not None:
+            self.gate.grant(ident, permit and not (self._finished or self._ending)
+                            and self.runtime.session_current())
 
     def _failure(self, message):
         self._failure_message = message
@@ -454,15 +445,13 @@ class CallWindow(QWidget):
         # Local disposal is bounded; it is not a claim of server hangup ACK.
         message = 'Микрофон и камера остановлены. Результат завершения звонка на сервере неизвестен.'
         self._finished = self._force_dispose = True
-        self.gate.armed = False
+        if self.gate is not None:
+            self.gate.armed = False
         self._js('stopTracks')
         self.runtime.close()
-        # Replacing/deleting the old renderer also releases capture when its JS
-        # event loop is stalled and cannot execute stopTracks itself.
-        old_page = self.page
-        self.page = _Page(self.profile, self._server.origin, self.view)
-        self.view.setPage(self.page)
-        old_page.deleteLater()
+        if self.gate is not None:
+            self.gate.shutdown()
+            self.gate = None
         self.status.setText(message)
         for button in (self.mic, self.camera, self.hangup):
             button.setEnabled(False)
@@ -485,8 +474,10 @@ class CallWindow(QWidget):
             event.ignore()
             return
         self.runtime.close()
+        if self.gate is not None:
+            self.gate.shutdown()
+            self.gate = None
         if self._server:
-            self.gate.armed = False
             self._server.close()
             self._server = None
         event.accept()

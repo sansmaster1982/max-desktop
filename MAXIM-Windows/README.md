@@ -1,9 +1,9 @@
-# MAXIM для Windows x64
+# MAXIM 1.3.0 Beta 3 для Windows x64
 
-**[Скачать программу со звонками и видео · ZIP](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.2/MAXIM-1.3.0-beta.2-windows-x64.zip)**
+**[Скачать MAXIM для Windows x64 (ZIP, 69,5 МБ)](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.zip)** · [7z, 48,2 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.7z) · [Исходники](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/SHA256SUMS.txt)
 
-1. Закройте прежний MAXIM и распакуйте весь архив в новую папку.
-2. Запустите **MAXIM.exe**. Папку **_internal** оставьте рядом с ним. Python устанавливать не нужно.
-3. Для первого звонка откройте «Звонки» → «Подключить звонки» → «Загрузить». В личном чате нажмите трубку или камеру и подтвердите вызов.
+Распакуйте ZIP или 7z целиком в новую папку и откройте `MAXIM\MAXIM.exe`. Оставьте рядом папку `_internal`.
 
-[Описание Beta 2](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.3.0-beta.2) · [Контрольные суммы](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.2/SHA256SUMS.txt) · [Стабильная версия 1.2.0](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.2.0)
+Для аудио- и видеозвонков MAXIM теперь использует системный Microsoft Edge WebView2. Отдельную копию Chromium убрали из архива. Если WebView2 на компьютере нет, [установите Evergreen Runtime для Windows x64 с сайта Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download). Для переписки он не нужен.
+
+[Как подключить звонки](../README.md#как-позвонить) · [Как собрать EXE из исходников](../BUILDING.md)

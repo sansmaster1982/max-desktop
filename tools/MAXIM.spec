@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 root = Path(os.environ['MAXIM_PUBLIC_SOURCE']).resolve()
+call_host = Path(os.environ['MAXIM_CALL_HOST']).resolve()
 tools = Path(SPECPATH)
 data = [(str(root / 'maxclient/resources/maxim.ico'), 'maxclient/resources'),
         (str(root / 'maxclient/resources/maxim_icon.png'), 'maxclient/resources')]
@@ -12,25 +13,24 @@ data += [(str(root / 'maxclient/ui/calls_web' / name), 'maxclient/ui/calls_web')
          for name in ('index.html', 'main.mjs', 'session.mjs')]
 data += [(str(root / 'LICENSE'), '.')]
 a = Analysis([str(root / 'run.py')], pathex=[str(root)], binaries=[], datas=data,
-             hiddenimports=['qrcode.image.pil', 'maxclient.ui.call_window',
-                            'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
-                            'PySide6.QtWebChannel'], hookspath=[], hooksconfig={},
+             hiddenimports=['qrcode.image.pil', 'maxclient.ui.call_window'],
+             hookspath=[], hooksconfig={},
              runtime_hooks=[str(tools / 'runtime_selftest_guard.py')],
              excludes=['tkinter', 'pytest', 'IPython', 'matplotlib', 'numpy', 'scipy',
                        'PyQt5', 'PyQt6', 'PySide2',
                        'OpenSSL',
                        'clr', 'pythonnet', 'clr_loader',
-                       'PySide6.QtWebEngineQuick', 'maxclient.ui.miniapp_window',
+                       'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
+                       'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',
+                       'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtQuickWidgets',
+                       'maxclient.ui.miniapp_window',
                        'maxclient.ui.direct_web', 'maxclient.core.dark_call_signal'],
              noarchive=False, optimize=0)
 
-# Qt's QML discovery pulls in unrelated applications and plugins. This is a
-# Widgets app. Keep the release Qt libraries imported by the bindings, their
-# native dependencies, the selected plugins and the WebEngine process.
+# The virtual keyboard plugin alone brings in Qt Quick and QML. The
+# video panel uses the system WebView2 runtime inside a native QWidget.
 qt_runtime = {('qt6' + part + '.dll').lower() for part in (
-    'Core Gui Multimedia MultimediaWidgets Network OpenGL Pdf Positioning PrintSupport '
-    'Qml QmlMeta QmlModels QmlWorkerScript Quick QuickWidgets SerialPort Svg '
-    'WebChannel WebEngineCore WebEngineWidgets Widgets'
+    'Core Gui Multimedia MultimediaWidgets Network Pdf Svg Widgets'
 ).split()}
 def runtime_file(item):
     path = item[0].replace('\\', '/').lower()
@@ -43,6 +43,9 @@ def runtime_file(item):
 
 a.datas = [item for item in a.datas if runtime_file(item)]
 a.binaries = [item for item in a.binaries if runtime_file(item)]
+# Keep these private to the helper and byte-for-byte intact. Feeding them to
+# Analysis can reclassify PE files and add unrelated DLLs from the build PC.
+a.datas += [('call_host/' + file.name, str(file), 'DATA') for file in sorted(call_host.iterdir())]
 modules = {name for name, _, _ in a.pure}
 if not {'maxclient.ui.call_window', 'maxclient.core.call_assets'} <= modules:
     raise SystemExit('Missing ordinary call modules')

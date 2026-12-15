@@ -13,6 +13,7 @@ import sys
 
 CALL_SHELL = Path('maxclient/ui/calls_web')
 CALL_FILES = {'index.html', 'main.mjs', 'session.mjs'}
+HOST_FILES = {'MAXIM.CallHost.exe', 'WebView2Loader.dll', 'Microsoft.Web.WebView2.Core.dll'}
 PRIVATE_FILES = {'session.json', 'settings.json', 'device_id.txt', 'device_profile.json',
                  'max_auth_token.txt', 'max_login_token.txt', '.env', 'cache.db-wal', 'cache.db-shm'}
 
@@ -31,31 +32,43 @@ def check_call_shell(root):
     return {name: sha(folder / name) for name in sorted(CALL_FILES)}
 
 
-def check_bundle(bundle, expected_shell):
+def check_call_host(folder):
+    if (not folder.is_dir() or folder.resolve() != folder
+            or {p.name for p in folder.iterdir()} != HOST_FILES
+            or any(not p.is_file() or p.is_symlink() for p in folder.iterdir())):
+        raise SystemExit('Expected only the MAXIM call host and its two WebView2 SDK libraries')
+    return {name: sha(folder / name) for name in sorted(HOST_FILES)}
+
+
+def check_bundle(bundle, expected_shell, expected_host):
     internal = bundle / '_internal'
     if check_call_shell(internal) != expected_shell:
         raise SystemExit('Bundled call shell differs from source')
+    if check_call_host(internal / 'call_host') != expected_host:
+        raise SystemExit('Bundled call host differs from build')
+    for notice in ('LICENSE.txt', 'NOTICE.txt'):
+        if not (bundle / 'third_party_licenses/WebView2' / notice).is_file():
+            raise SystemExit(f'Missing WebView2 notice: {notice}')
     qt = internal / 'PySide6'
-    required = ('QtWebEngineCore.pyd', 'QtWebEngineWidgets.pyd', 'QtWebChannel.pyd',
-                'QtWebEngineProcess.exe', 'resources/qtwebengine_resources.pak',
-                'resources/icudtl.dat', 'resources/v8_context_snapshot.bin',
-                'translations/qtwebengine_locales/ru.pak')
+    required = ('QtMultimedia.pyd', 'QtMultimediaWidgets.pyd', 'Qt6Multimedia.dll',
+                'Qt6MultimediaWidgets.dll', 'plugins/multimedia/ffmpegmediaplugin.dll',
+                'plugins/multimedia/windowsmediaplugin.dll', 'plugins/platforms/qwindows.dll')
     for name in required:
         if not (qt / name).is_file():
-            raise SystemExit(f'Missing Qt call runtime file: {name}')
-    dlls = {'qt6webenginecore.dll', 'qt6webenginewidgets.dll', 'qt6webchannel.dll'}
+            raise SystemExit(f'Missing Qt runtime file: {name}')
     for path in bundle.rglob('*'):
         rel = path.relative_to(bundle)
         name = path.name.lower()
+        if (internal in path.parents and
+                (name.startswith(('qtwebengine', 'qt6webengine', 'qtwebchannel', 'qt6webchannel',
+                                  'qtqml', 'qt6qml', 'qtquick', 'qt6quick', 'qt6virtualkeyboard'))
+                 or name in {'msedgewebview2.exe', 'qml'})):
+            raise SystemExit(f'Unexpected web or QML runtime in MAXIM build: {rel}')
         if (name in PRIVATE_FILES or name in {'vendor', '.local', 'direct_web'}
                 or path.stem.lower() in {'miniapp_window', 'dark_call_signal'}
                 or path.suffix.lower() in {'.db', '.sqlite', '.sqlite3', '.js', '.cjs'}
                 or (path.suffix.lower() == '.mjs' and path.parent != internal / CALL_SHELL)):
             raise SystemExit(f'Unexpected file in portable build: {rel}')
-        if path.is_file():
-            dlls.discard(name)
-    if dlls:
-        raise SystemExit('Missing Qt call libraries: ' + ', '.join(sorted(dlls)))
 
 
 def source_manifest(source):
@@ -76,6 +89,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--seven-zip', type=Path, help='Optional path to 7z.exe for optimized ZIP and 7z')
     args = parser.parse_args()
     source, out = args.source.resolve(), args.out.resolve()
     module = ast.parse((source / 'maxclient' / '__init__.py').read_text(encoding='utf-8'))
@@ -103,9 +117,13 @@ def main():
         raise SystemExit('Unexpected public asset')
     out.mkdir(parents=True, exist_ok=False)
     source_hashes = source_manifest(source)
+    from build_call_host import build_host
+    host_dir = build_host(out)
+    host_hashes = check_call_host(host_dir)
     env = os.environ.copy()
     env.pop('MAXIM_CALLS_VENDOR_DIR', None)
     env['MAXIM_PUBLIC_SOURCE'] = str(source)
+    env['MAXIM_CALL_HOST'] = str(host_dir)
     env['PYINSTALLER_CONFIG_DIR'] = str(out / 'pyinstaller-cache')
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     # Do not resolve Qt's Windows ICU dependency against unrelated native tools
@@ -133,7 +151,7 @@ def main():
         dest = bundle / resource
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / resource, dest)
-    check_bundle(bundle, call_shell)
+    check_bundle(bundle, call_shell, host_hashes)
     smoke = out / 'smoke'
     smoke.mkdir()
     for key in ('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'MAX_DESKTOP_DATA_DIR'):
@@ -155,19 +173,34 @@ def main():
     after = source_manifest(source)
     if source_hashes != after:
         raise SystemExit('Source changed during build')
-    archive = Path(shutil.make_archive(str(out / f'MAXIM-{version}-windows-x64'), 'zip', bundle.parent, bundle.name))
+    stem = out / f'MAXIM-{version}-windows-x64'
+    archive = Path(f'{stem}.zip')
+    if args.seven_zip:
+        seven = str(args.seven_zip.resolve(strict=True))
+        compact = Path(f'{stem}.7z')
+        for target, options in ((archive, ['-tzip', '-mm=Deflate', '-mmt=4']),
+                                (compact, ['-t7z', '-md=64m', '-mmt=2', '-ms=on'])):
+            subprocess.run([seven, 'a', '-mx=9', '-bso0', '-bsp0', *options, str(target), bundle.name],
+                           cwd=bundle.parent, check=True)
+            subprocess.run([seven, 't', '-bso0', '-bsp0', str(target)], cwd=bundle.parent, check=True)
+    else:
+        shutil.make_archive(str(stem), 'zip', bundle.parent, bundle.name)
     receipt = {'version': version, 'python': sys.version, 'dependencies': versions,
         'sourceManifest': source_hashes, 'sourceUnchanged': True, 'selftestPassed': True,
         'selftestScope': 'isolated empty data; login UI, WebSocket import, offline QR, QtMultimedia, Dark Message file, chat, lock and unlock',
         'realLoginTested': False, 'networkGuard': 'Python audit hook; no native-network verification claim',
         'binarySigned': False, 'licenseReviewRequired': True, 'byteReproducibilityClaimed': False,
-        'webEngineBundled': True, 'webChannelBundled': True, 'miniappsAvailableInExecutable': False,
+        'webEngineBundled': False, 'webChannelBundled': False, 'miniappsAvailableInExecutable': False,
+        'callHostSha256': host_hashes, 'webView2RuntimeRequiredForCalls': True,
+        'webView2RuntimeBundled': False, 'qmlBundled': False,
         'callShellSha256': call_shell, 'callSdkBundled': False, 'callSdkRequiredExternally': True,
         'realCallTestedByBuild': False,
         'optionalCryptoExcluded': ['OpenSSL'],
         'optionalDotNetExcluded': ['clr', 'pythonnet', 'clr_loader'],
         'exeSha256': sha(bundle / 'MAXIM.exe'), 'zipSha256': sha(archive), 'zipBytes': archive.stat().st_size,
         'buildLogSha256': sha(out / 'build.log'), 'selftestLogSha256': sha(smoke / 'selftest.log')}
+    if args.seven_zip:
+        receipt.update(sevenZipSha256=sha(compact), sevenZipBytes=compact.stat().st_size)
     (out / 'build_receipt.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     print(json.dumps({'archive': str(archive), 'zipSha256': receipt['zipSha256'], 'selftestPassed': True}))
 

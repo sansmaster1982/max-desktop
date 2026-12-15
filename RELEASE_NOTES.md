@@ -1,3 +1,17 @@
+# MAXIM 1.3.0 Beta 3 для Windows x64
+
+**Сократили размер сборки для Windows на 65%.** ZIP весит 69,5 МБ вместо 197,4 МБ. После распаковки MAXIM занимает 163,6 МБ вместо 470,7 МБ.
+
+**[Скачать MAXIM для Windows x64 (ZIP, 69,5 МБ)](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.zip)** · [7z, 48,2 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.7z) · [Исходники](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/SHA256SUMS.txt)
+
+Для аудио- и видеозвонков MAXIM теперь использует системный Microsoft Edge WebView2. Отдельную копию Chromium убрали из архива. Если WebView2 на компьютере нет, [установите Evergreen Runtime для Windows x64 с сайта Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download). Для переписки он не нужен.
+
+Распакуйте один из архивов для Windows целиком в новую папку и запустите `MAXIM\MAXIM.exe`. Для запуска не нужен Python. Сборка тестовая, EXE не подписан.
+
+Проверили запуск, Dark Message и пять сценариев звонков на виртуальных устройствах. Реальный разговор на новой сборке пока не проверяли. Dark Message по-прежнему защищает сообщения и файлы. На аудио- и видеозвонки через MAX он не распространяется.
+
+[Как подключить звонки](https://github.com/sansmaster1982/max-desktop/blob/v1.3.0-beta.3/README.md#как-позвонить) · [Планы](https://github.com/sansmaster1982/max-desktop/blob/v1.3.0-beta.3/ROADMAP.md) · [Сообщить об ошибке](https://github.com/sansmaster1982/max-desktop/issues)
+
 # MAXIM 1.3.0 Beta 2 для Windows x64
 
 В этом предварительном выпуске появились личные аудио- и видеозвонки через MAX. Можно звонить пользователям официального приложения и принимать входящие вызовы в MAXIM.
