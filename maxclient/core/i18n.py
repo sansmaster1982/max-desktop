@@ -23,6 +23,7 @@ from ._file_download_translations import FILE_DOWNLOAD_TRANSLATIONS
 from ._photo_viewer_translations import PHOTO_VIEWER_TRANSLATIONS
 from ._search_translations import SEARCH_TRANSLATIONS
 from ._codes_dialog_translations import CODES_DIALOG_TRANSLATIONS
+from ._usage_guide_translations import USAGE_GUIDE_TRANSLATIONS
 
 SUPPORTED_LANGUAGES = ('ru', 'en', 'es', 'pt', 'fr', 'uz', 'be')
 LANGUAGE_TITLES = ('Русский', 'English', 'Español', 'Português (Brasil)', 'Французский', 'O‘zbekcha', 'Беларуская')
@@ -32,6 +33,7 @@ LANGUAGE_SUBTITLES = ('Русский', 'Английский', 'Испанск�
 # Columns follow en, es, pt-BR, fr, uz, be. The public strings are in the separate
 # generated catalogue and retain their source provenance.
 _OWN = {
+    'Открыть справку MAX': ('Open MAX Help', 'Abrir la ayuda de MAX', 'Abrir a ajuda do MAX', 'Ouvrir l’aide de MAX', 'MAX yordamini ochish', 'Адкрыць даведку MAX'),
     'Закрыть MAXIM?': ('Close MAXIM?', '¿Cerrar MAXIM?', 'Fechar o MAXIM?', 'Fermer MAXIM ?', 'MAXIM yopilsinmi?', 'Закрыць MAXIM?'),
     'Черновики и незаконченные записи пропадут. Отправка сообщений может прерваться.': (
         'Drafts and unfinished recordings will be lost. Messages may not finish sending.',
@@ -64,6 +66,31 @@ _OWN = {
     'Найти в загруженных сообщениях': ('Find in loaded messages', 'Buscar en los mensajes cargados', 'Buscar nas mensagens carregadas', 'Rechercher dans les messages chargés', 'Yuklangan xabarlardan topish', 'Знайсці ў загружаных паведамленнях'),
     'Отменить ответ': ('Cancel reply', 'Cancelar respuesta', 'Cancelar resposta', 'Annuler la réponse', 'Javobni bekor qilish', 'Скасаваць адказ'),
     'Выберите файл': ('Choose a file', 'Elige un archivo', 'Escolha um arquivo', 'Choisir un fichier', 'Faylni tanlang', 'Выберыце файл'),
+    'Подпись': ('Caption', 'Descripción', 'Legenda', 'Légende', 'Izoh', 'Подпіс'),
+    'Dark Message выключен': (
+        'Dark Message is off', 'Dark Message desactivado', 'Dark Message desativado',
+        'Dark Message désactivé', 'Dark Message o‘chirilgan', 'Dark Message выключаны'),
+    'Dark Message включён. Файл будет отправлен без подписи.': (
+        'Dark Message is on. The file will be sent without a caption.',
+        'Dark Message activado. El archivo se enviará sin descripción.',
+        'Dark Message ativado. O arquivo será enviado sem legenda.',
+        'Dark Message activé. Le fichier sera envoyé sans légende.',
+        'Dark Message yoqilgan. Fayl izohsiz yuboriladi.',
+        'Dark Message уключаны. Файл будзе адпраўлены без подпісу.'),
+    'Настройки Dark Message изменились. Выберите файл заново.': (
+        'Dark Message settings changed. Choose the file again.',
+        'La configuración de Dark Message ha cambiado. Elige el archivo de nuevo.',
+        'As configurações do Dark Message mudaram. Escolha o arquivo novamente.',
+        'Les paramètres de Dark Message ont changé. Sélectionnez à nouveau le fichier.',
+        'Dark Message sozlamalari o‘zgardi. Faylni qayta tanlang.',
+        'Налады Dark Message змяніліся. Выберыце файл нанова.'),
+    'Файл изменился или недоступен. Выберите его заново.': (
+        'The file has changed or is unavailable. Choose it again.',
+        'El archivo ha cambiado o no está disponible. Elígelo de nuevo.',
+        'O arquivo mudou ou está indisponível. Escolha-o novamente.',
+        'Le fichier a changé ou n’est plus disponible. Sélectionnez-le à nouveau.',
+        'Fayl o‘zgargan yoki mavjud emas. Uni qayta tanlang.',
+        'Файл змяніўся або недаступны. Выберыце яго нанова.'),
     'Зашифровать и отправить файл…': (
         'Encrypt and send a file…', 'Cifrar y enviar un archivo…', 'Criptografar e enviar um arquivo…',
         'Chiffrer et envoyer un fichier…', 'Faylni shifrlash va yuborish…', 'Зашыфраваць і адправіць файл…'),
@@ -864,6 +891,8 @@ def _catalog(language: str) -> dict[str, str]:
     for source, original in _ALIASES.items():
         if _source_key(original) in data:
             data[_source_key(source)] = data[_source_key(original)]
+    for source, values in USAGE_GUIDE_TRANSLATIONS.items():
+        data.setdefault(_source_key(source), values[index])
     return data
 
 

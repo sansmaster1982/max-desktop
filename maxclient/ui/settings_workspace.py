@@ -272,13 +272,41 @@ class SettingsWorkspace(QWidget):
         self._text_page('business', 'MAX для бизнеса',
                         'Работа с бизнес-профилем пока не подключена в этом клиенте. '
                         'Используйте официальный MAX для настройки бизнес-профиля.')
-        self._text_page('help', 'Помощь',
-                        'Сообщения открываются в разделах «Все», «Новые» и «Каналы». '
-                        'Настройки клавиатуры, папка загрузок и оформление находятся в этом меню.\n\n'
-                        'Для справки по возможностям MAX откройте официальный сайт.',
-                        'Открыть справку MAX', lambda: QDesktopServices.openUrl(QUrl('https://help.max.ru/')))
+        self._build_help()
         self._build_about()
         self.select_page('profile')
+
+    def _build_help(self):
+        from .usage_guide import TOPICS
+        layout = self._page('help')
+        layout.setSpacing(8)
+        for title, text in TOPICS:
+            toggle = QPushButton()
+            toggle.setObjectName('SettingsHelpTopic')
+            toggle.setMinimumHeight(54)
+            toggle.setCheckable(True)
+            header = QHBoxLayout(toggle)
+            header.setContentsMargins(15, 12, 15, 12)
+            label = self._bind_text(_label(name='SettingsHelpTitle', wrap=True), title)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            header.addWidget(label, 1)
+            self._bind_text(toggle, title, 'setAccessibleName')
+            marker = _label('+', name='SettingsSecondary')
+            marker.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            header.addWidget(marker)
+            layout.addWidget(toggle)
+            body = self._bind_text(_label(wrap=True), text)
+            body.setContentsMargins(15, 4, 15, 12)
+            body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            body.hide()
+            toggle.toggled.connect(body.setVisible)
+            toggle.toggled.connect(lambda opened, icon=marker: icon.setText('−' if opened else '+'))
+            layout.addWidget(body)
+        official = self._bind_text(QPushButton(), 'Открыть справку MAX')
+        official.setObjectName('SettingsContentAction')
+        official.clicked.connect(lambda: QDesktopServices.openUrl(QUrl('https://help.max.ru/')))
+        layout.addWidget(official)
+        layout.addStretch(1)
 
     def _build_about(self):
         layout = self._page('about')
@@ -1292,6 +1320,11 @@ class SettingsWorkspace(QWidget):
             #SettingsProfileAction:hover {{background:{border};}}
             #SettingsContentAction {{background:{white};border:0;border-radius:12px;text-align:left;padding:16px;color:{text};}}
             #SettingsContentAction:hover {{background:{hover};}}
+            #SettingsHelpTopic {{background:{white};border:1px solid transparent;border-radius:12px;padding:0;}}
+            #SettingsHelpTopic:hover {{background:{hover};}}
+            #SettingsHelpTopic:checked {{background:{selected};}}
+            #SettingsHelpTopic:focus {{border:1px solid #0085FF;}}
+            #SettingsHelpTitle {{background:transparent;color:{text};font-size:15px;font-weight:600;}}
             #SettingsContentAction:disabled {{color:{secondary};}}
             #SettingsUpdateButton {{background:{action};border:0;border-radius:10px;padding:8px 12px;color:{secondary};}}
             #SettingsReadRow {{background:{white};border-radius:12px;padding:16px;color:{text};}}

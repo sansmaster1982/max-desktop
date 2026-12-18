@@ -767,13 +767,14 @@ class RecoveryEmailDialog(_LocalizedDialog):
     def __init__(self, service: MaxService, parent: QWidget | None = None) -> None:
         super().__init__(service, parent)
         self._track_id: str | None = None
-        self._bind(self, "Recovery email", 'setWindowTitle')
+        self._requested_email = ''
+        self._bind(self, "Почта для восстановления", 'setWindowTitle')
         self.resize(380, 320)
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 20, 20, 20)
         root.setSpacing(10)
 
-        title = self._widget(QLabel, "Recovery email для 2FA")
+        title = self._widget(QLabel, "Почта для восстановления")
         title.setStyleSheet("font-size:16px; font-weight:700;")
         root.addWidget(title)
 
@@ -824,8 +825,11 @@ class RecoveryEmailDialog(_LocalizedDialog):
         self.error.hide()
         self.send_btn.setEnabled(False)
         self._bind(self.send_btn, "…")
+        self._requested_email = self.email.text().strip()
+        self.email.setEnabled(False)
+        self.current.setEnabled(False)
         self._run(
-            self.service.start_set_recovery_email, self.email.text(),
+            self.service.start_set_recovery_email, self._requested_email,
             current_password=self.current.text(),
             on_done=self._code_sent,
             on_error=self._send_fail,
@@ -844,7 +848,7 @@ class RecoveryEmailDialog(_LocalizedDialog):
         self.confirm_btn.show()
         self._plain_information(
             'Код отправлен',
-            self._tr("Код подтверждения отправлен на {email}. Введите его из письма.", email=self.email.text().strip()),
+            self._tr("Код подтверждения отправлен на {email}. Введите его из письма.", email=self._requested_email),
         )
 
     def _send_fail(self, message: str) -> None:
@@ -854,6 +858,8 @@ class RecoveryEmailDialog(_LocalizedDialog):
             self._unknown()
             return
         self.send_btn.setEnabled(True)
+        self.email.setEnabled(True)
+        self.current.setEnabled(True)
         self._bind(self.send_btn, "Отправить код")
         self._err(message, raw=True)
 
@@ -868,16 +874,39 @@ class RecoveryEmailDialog(_LocalizedDialog):
         self._bind(self.confirm_btn, "…")
         self._run(
             self.service.confirm_recovery_email, self._track_id, self.code.text(),
-            on_done=lambda _r: self._ok(),
+            on_done=lambda _r: self._verify_binding(),
             on_error=self._confirm_fail,
             **({'context': self._context} if self._has_context else {}),
         )
 
-    def _ok(self) -> None:
+    def _verify_binding(self) -> None:
+        # Acknowledgement of the code is not proof of the address. Never
+        # replay a confirmed write, even when the subsequent read fails.
         if not self._current():
             return
-        QMessageBox.information(self, self._tr('Готово'), self._tr('Recovery email привязан.'))
-        self.accept()
+        self._track_id = None
+        self.code.clear()
+        self.code.setEnabled(False)
+        self._run(
+            self.service.get_2fa_status,
+            on_done=self._report_binding,
+            on_error=lambda _error: self._report_binding(None),
+            **({'context': self._context} if self._has_context else {}),
+        )
+
+    def _report_binding(self, status) -> None:
+        if not self._current():
+            return
+        address = status.get('email') if isinstance(status, dict) else None
+        if (self._requested_email and isinstance(address, str)
+                and status.get('enabled') is True
+                and address.lower() == self._requested_email.lower()):
+            QMessageBox.information(self, self._tr('Готово'), self._tr('Почта для восстановления привязана.'))
+        else:
+            QMessageBox.warning(self, self._tr('Почта для восстановления'),
+                                self._tr('MAX принял код. Привязку почты подтвердить не удалось. Проверьте адрес в настройках безопасности.'))
+        if self._current():
+            self.accept()
 
     def _confirm_fail(self, message: str) -> None:
         if not self._current():

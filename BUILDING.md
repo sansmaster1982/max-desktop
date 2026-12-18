@@ -1,6 +1,6 @@
-# Сборка MAXIM 1.3.0 Beta 3 для Windows x64
+# Сборка MAXIM 1.3.0 Beta 4 для Windows x64
 
-Используйте исходники Beta 3, Windows x64, CPython **3.11.9** и компилятор .NET Framework 4.x из системной папки `Microsoft.NET\Framework64\v4.0.30319`. Чтобы звонить, установите [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download).
+Используйте исходники Beta 4, Windows x64, CPython **3.11.9** и компилятор .NET Framework 4.x из системной папки `Microsoft.NET\Framework64\v4.0.30319`. Чтобы звонить, установите [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download).
 
 ## Подготовка SDK
 
@@ -35,7 +35,7 @@ py -3.11 -m venv .venv
 | Путь | Содержимое |
 | --- | --- |
 | `dist/MAXIM/MAXIM.exe` | Программа. Для запуска сохраните рядом папку `_internal` со всеми библиотеками. |
-| `MAXIM-1.3.0-beta.3-windows-x64.zip` | Переносимая папка `MAXIM` целиком |
+| `MAXIM-1.3.0-beta.4-windows-x64.zip` | Переносимая папка `MAXIM` целиком |
 | `build.log` и `smoke/selftest.log` | Журналы сборки и проверки запуска |
 | `build_receipt.json` | Версии зависимостей, результаты проверок и контрольные суммы исходников, EXE и ZIP |
 

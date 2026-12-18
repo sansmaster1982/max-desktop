@@ -1556,7 +1556,7 @@ class ChatView(QWidget):
             self._recorder.pause()
 
     def _restore_unsent_text(self, chat_id, draft, reply, binding):
-        """A failure before local storage may restore only an empty composer."""
+        """A known failure may restore only the original chat's empty composer."""
         if binding is not None:
             client, _, owner = binding
             context = getattr(client, 'authenticated_session', None)
@@ -1631,7 +1631,10 @@ class ChatView(QWidget):
                 return
             if self._text_attempts.get(chat_id) is stored:
                 del self._text_attempts[chat_id]
-                if (error is not None and message is None and not stored.is_set()
+                # Never suggest a duplicate after an ambiguous write. A definite
+                # refusal can be edited even if the pending row was already saved.
+                rejected = getattr(message, 'status', None) == 'failed'
+                if ((rejected or (error is not None and message is None and not stored.is_set()))
                         and (dark_identity is None or self.dark_bar.store.snapshot(*dark_identity) == dark_state)):
                     if dark_state.enabled and self.dark_bar.identity != dark_identity:
                         self.dark_bar.recover(dark_identity, dark_state, draft)
@@ -1705,7 +1708,15 @@ class ChatView(QWidget):
                     and (reason in LOCAL_UPLOAD_ERRORS or reason == MEDIA_TARGET_CHANGED)):
                 reason = self._message_tr(reason)
             title = 'Отправка не подтверждена' if unknown else 'Сообщение не отправлено'
-            QMessageBox.warning(self, self._message_tr(title), str(reason))
+            # The server can supply the reason. Render it as text only.
+            box = QMessageBox(QMessageBox.Icon.Warning, self._message_tr(title), '', parent=self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(str(reason))
+            if unknown:
+                box.setInformativeText(self._message_tr('Результат действия неизвестен. Проверьте сообщение перед повторной попыткой.'))
+            box.exec()
+            if isValid(box):
+                box.deleteLater()
 
     def _attach_menu(self) -> None:
         if self.chat is None or not self.dark_bar.writable():
@@ -1721,7 +1732,7 @@ class ChatView(QWidget):
                 self._pick_and_send(kind, file_filter)
 
         if state.enabled:
-            menu.addAction('Зашифровать и отправить файл…', lambda: pick(
+            menu.addAction(self._message_tr('Зашифровать и отправить файл…'), lambda: pick(
                 AttachKind.FILE, self._message_tr("Все файлы") + " (*)"))
             menu.addAction(self._message_tr('Расшифровать файл .darkm…'), self._read_dark_file)
             menu.exec(self.attach_btn.mapToGlobal(self.attach_btn.rect().topRight()))
@@ -1775,34 +1786,85 @@ class ChatView(QWidget):
         self._send_media_async(method, binding[0], packet, _binding=binding[2])
 
     def _pick_and_send(self, kind: AttachKind, file_filter: str) -> None:
+        from ..core.dark_message import MAX_FILE_BYTES, MAX_PAYLOAD_BYTES
+        from ..core.file_download_transport import capture_target
+        from .attachment_preview import preview_attachment
+
         if self.chat is None or not self.dark_bar.writable():
             return
         state = self.dark_bar.state
+        identity = self.dark_bar.identity
         target = self._media_target()
+
+        def recipient():
+            chat = self.chat
+            return chat.display, chat.peer_user_id, chat.chat_type, chat.is_group, chat.is_channel
+
+        address = recipient()
+
+        def current():
+            # Both the native picker and the preview run nested event loops.
+            if not isValid(self):
+                return False
+            if not self.chat_metadata_binding_current(target) or recipient() != address:
+                reason = MEDIA_TARGET_CHANGED
+            elif (identity != self.dark_bar.identity or state != self.dark_bar.state
+                    or not self.dark_bar.valid()):
+                reason = 'Настройки Dark Message изменились. Выберите файл заново.'
+            else:
+                return True
+            QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(reason))
+            return False
+
         path, _ = QFileDialog.getOpenFileName(self, self._message_tr("Выберите файл"), "", file_filter)
-        if (not path or not self._media_target_current(target) or state != self.dark_bar.state
-                or not self.dark_bar.writable()):
+        if not path or not current():
             return
-        if state.enabled:
-            from ..core.file_download_transport import capture_target
-            try:
-                source = capture_target(path)
-            except (ValueError, OSError):
-                QMessageBox.warning(self, 'Dark Message', 'Не удалось открыть выбранный файл.')
-                return
-            self._send_media_async(self.service.send_media, target[0], path, AttachKind.FILE,
-                                   text='', dark_source=source, **self.dark_bar.options())
-            return
-        if path.casefold().endswith('.darkm'):
+        relay = path.casefold().endswith('.darkm')
+        if not state.enabled and relay:
             # Even an encrypted document can expose the sender's filename.
             # Picker filters are advisory, including the photo and video filters.
-            self._send_dark(self.chat_metadata_binding(), True, path)
+            self._send_dark(target, True, path)
             return
-        draft = self.input.toPlainText()
-        self.input.clear()
-        self._drafts.pop(target[0], None)
+        try:
+            source = capture_target(path)
+            if not source.exists:
+                raise ValueError()
+            size = source.file_stat[3]
+            if state.enabled and size > (MAX_PAYLOAD_BYTES if relay else MAX_FILE_BYTES):
+                raise ValueError()
+        except (ValueError, OSError):
+            QMessageBox.warning(self, self._message_tr('Не отправлено'),
+                                self._message_tr('Не удалось открыть файл. Проверьте доступ и размер.'))
+            return
+        if not state.enabled and not size:
+            QMessageBox.warning(self, self._message_tr('Не отправлено'),
+                                self._message_tr('Пустой файл нельзя отправить. Выберите другой файл.'))
+            return
+        draft = None if state.enabled else self.input.toPlainText()
+        replying = not state.enabled and self._reply_target is not None
+        caption = preview_attachment(self, self._message_action_language(), name=os.path.basename(path),
+                                     size=size, recipient=address[0], chat_id=target[0], caption=draft)
+        if caption is None or not current():
+            return
+        try:
+            if capture_target(path) != source:
+                raise ValueError()
+        except (ValueError, OSError):
+            QMessageBox.warning(self, self._message_tr('Не отправлено'),
+                                self._message_tr('Файл изменился или недоступен. Выберите его заново.'))
+            return
+        if state.enabled:
+            self._send_media_async(self.service.send_media, target[0], path, AttachKind.FILE,
+                                   text='', dark_source=source, _binding=target[2], **self.dark_bar.options())
+            return
+        # Attachments carry no reply, so leave its draft and quote together.
+        consume_draft = not replying and self._reply_target is None and self.input.toPlainText() == draft
+        if consume_draft:
+            self.input.clear()
+            self._drafts.pop(target[0], None)
         self._send_media_async(self.service.send_media, target[0], path, kind,
-                               caption_draft=draft, text=draft.strip(), **self.dark_bar.options())
+                               caption_draft=caption if consume_draft else '', text=caption.strip(),
+                               selected_source=source, _binding=target[2], **self.dark_bar.options())
 
     def _media_target(self):
         return self.chat.id, self._history_generation, self._capture_history_context()
@@ -1867,7 +1929,8 @@ class ChatView(QWidget):
             QMessageBox.warning(self, self._message_tr('Не отправлено'), self._message_tr(MEDIA_TARGET_CHANGED))
             return
         QMessageBox.warning(self, self._message_tr("Не удалось отправить"),
-                            tr("Ошибка загрузки: {error}", self._message_action_language(), error=message))
+                            tr("Ошибка загрузки: {error}", self._message_action_language(),
+                               error=self._message_tr(message)))
 
     # ───────────────────────── voice ─────────────────────────
 

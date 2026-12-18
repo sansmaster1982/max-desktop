@@ -11,6 +11,7 @@ import re
 import copy
 import math
 import ntpath
+import os
 import shutil
 import tempfile
 import threading
@@ -220,6 +221,38 @@ def _video_play_url(reply) -> Optional[str]:
 # Сколько секунд сообщение с загруженным вложением ждёт новую сессию после обрыва.
 UPLOAD_SESSION_WAIT = 60.0
 MEDIA_TARGET_CHANGED = 'Чат или сеанс изменился. Выберите вложение заново.'
+
+
+@contextmanager
+def _confirmed_source(path, expected):
+    """Keep the confirmed Windows file readable but deny replacement and edits during upload."""
+    with ExitStack() as handles:
+        try:
+            if not expected.exists or capture_target(path) != expected:
+                raise ValueError()
+            if os.name == 'nt':
+                import ctypes as ct
+                from ctypes import wintypes as wt
+
+                kernel = ct.WinDLL('kernel32', use_last_error=True)
+                acquire = kernel.CreateFileW
+                acquire.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID,
+                                    wt.DWORD, wt.DWORD, wt.HANDLE)
+                acquire.restype = wt.HANDLE
+                release = kernel.CloseHandle
+                release.argtypes = (wt.HANDLE,)
+                release.restype = wt.BOOL
+                # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING. The photo
+                # converter and uploader can both open the original path.
+                handle = acquire(os.fspath(path), 0x80000000, 1, None, 3, 0, None)
+                if handle == wt.HANDLE(-1).value:
+                    raise OSError()
+                handles.callback(release, handle)
+                if capture_target(path) != expected:
+                    raise ValueError()
+        except (OSError, ValueError):
+            raise MaxUploadError('Файл изменился или недоступен. Выберите его заново.') from None
+        yield
 
 
 @contextmanager
@@ -2037,6 +2070,7 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
         context=None,
         dark_revision: int | None = None,
         dark_source=None,
+        selected_source=None,
     ) -> Message:
         upload_owner = self._upload_owner()
         owner, client, _epoch = upload_owner
@@ -2045,6 +2079,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
             raise MaxUploadError(MEDIA_TARGET_CHANGED)
         with self._sending(owner, chat_id, dark_revision) as state, ExitStack() as files:
             if state.enabled:
+                if selected_source is not None:
+                    raise ValueError('Настройки Dark Message изменились. Выберите файл заново.')
                 if kind is not AttachKind.FILE or text != '' or duration_ms is not None:
                     raise ValueError('При включённом шифровании отправьте файл без подписи.')
                 if context is None:
@@ -2064,6 +2100,8 @@ class MaxService(FolderBlockServiceMixin, SearchServiceMixin, ConversationInfoSe
                 self._require_upload_owner(upload_owner)
             elif dark_source is not None:
                 raise ValueError('Шифрование отключено. Выберите файл заново.')
+            elif selected_source is not None:
+                files.enter_context(_confirmed_source(path, selected_source))
             return self._deliver_media(chat_id, path, kind, text, duration_ms, on_progress,
                                        on_pending, context, upload_owner, state)
 
@@ -3728,11 +3766,12 @@ def _parse_2fa_details(frame) -> dict:
     d = frame.decoded
     if isinstance(d, dict):
         p = d.get("password", d)
-        if isinstance(p, dict) and type(p.get("enabled")) is bool:
+        if (isinstance(p, dict) and type(p.get("enabled")) is bool
+                and ("enabled" not in d or d["enabled"] is p["enabled"])):
             pm = {str(k): v for k, v in p.items()}
             return {
                 "enabled": pm["enabled"],
-                "email": _str(pm.get("email")),
+                "email": pm.get("email") if isinstance(pm.get("email"), str) else None,
                 "hint": _str(pm.get("hint")),
             }
     raise ValueError("MAX не вернул подтверждённое состояние 2FA")

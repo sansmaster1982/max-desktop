@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import copy
+import hashlib
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -187,7 +188,7 @@ def _refresh_signed_photos(old, incoming, raw):
 
 
 def _media_echo_key(item):
-    """Only an unambiguous upload ID can corroborate a missing send ACK."""
+    """Stable upload IDs for files, audio and video, including partial ACKs."""
     if not isinstance(item, dict) or item.get('deleted', False) is not False:
         return None
     kind = item.get('_type')
@@ -209,12 +210,37 @@ def _media_echo_key(item):
     return kind, value
 
 
-def _matches_echo_media(attaches, key):
+def _outgoing_echo_key(item):
+    """Photo uploads lack a file ID. Only an exact echo of the upload can prove one."""
+    if not isinstance(item, dict) or item.get('_type') != 'PHOTO':
+        return _media_echo_key(item)
+    token = item.get('photoToken')
+    if (not isinstance(token, str) or not token.strip() or item.get('token', token) != token
+            or item.get('type', 'PHOTO') != 'PHOTO'
+            or item.get('deleted', False) is not False or item.get('removed', False) is not False
+            or any(k in item for k in ('fileId', 'audioId', 'videoId', 'videoType'))):
+        return None
+    try:
+        return 'PHOTO', hashlib.sha256(token.encode('utf-8')).digest()
+    except UnicodeEncodeError:
+        return None
+
+
+def _cached_attaches(attaches, outgoing):
+    """Keep display metadata, never a reusable photo upload token."""
+    return json.dumps([dict(a.__dict__, token=None) if outgoing and a.type == 'PHOTO'
+                       else a.__dict__ for a in attaches], ensure_ascii=False)
+
+
+def _matches_echo_media(attaches, key, *, photo_digest=None):
     if key is None:
         return not attaches
     if len(attaches) != 1:
         return False
     attach = attaches[0]
+    if key[0] == 'PHOTO':
+        return (attach.type == 'PHOTO' and attach.deleted is False and attach.file_id is None
+                and photo_digest == key[1])
     kind = 'VIDEO_MSG' if attach.type == 'VIDEO' and attach.round_video is True else attach.type
     return not attach.deleted and type(attach.file_id) is int and (kind, attach.file_id) == key
 
@@ -289,6 +315,8 @@ class Store:
                 self._db.execute('ALTER TABLE messages ADD COLUMN update_time_ms INTEGER')
             if 'outbox_cid' not in message_cols:
                 self._db.execute('ALTER TABLE messages ADD COLUMN outbox_cid INTEGER')
+            if 'outbox_photo_digest' not in message_cols:
+                self._db.execute('ALTER TABLE messages ADD COLUMN outbox_photo_digest BLOB')
             self._db.execute('CREATE INDEX IF NOT EXISTS idx_msg_outbox ON messages(chat_id, outbox_cid) '
                              'WHERE outbox_cid IS NOT NULL')
             if 'time_confirmed' not in message_cols:
@@ -853,9 +881,7 @@ class Store:
             ).fetchone()
             if exists:
                 return False
-        attaches_json = json.dumps(
-            [a.__dict__ for a in m.attaches], ensure_ascii=False
-        ) if m.attaches else None
+        attaches_json = _cached_attaches(m.attaches, m.outgoing) if m.attaches else None
         self._db.execute(
             """INSERT INTO messages(chat_id, server_id, sender, text, time_ms,
                                     outgoing, status, local_id, attaches, reaction_info, link_json, update_time_ms, forwarded_json,
@@ -888,13 +914,14 @@ class Store:
             self._db.commit()
 
     def track_outgoing(self, chat_id: int, local_id: str, owner: int, cid: int, *, media=None) -> None:
-        """Save the outgoing ID and, if available, the upload ID in one transaction."""
+        """Commit the client ID and matching upload evidence before sending."""
         if type(cid) is not int or not 0 < cid < 2**63:
             raise ValueError('Invalid client message id')
         with self.account_scope(owner), self._db:
             serialized = None
+            photo_digest = None
             if media is not None:
-                key = _media_echo_key(media)
+                key = _outgoing_echo_key(media)
                 if key is None:
                     return  # Only an explicit ACK will confirm this upload.
                 row = self._db.execute(
@@ -903,13 +930,16 @@ class Store:
                 items = json.loads(row['attaches']) if row and row['attaches'] else []
                 if len(items) != 1 or items[0]['type'] != key[0]:
                     raise ValueError('Outgoing attachment changed')
-                items[0]['file_id'] = key[1]
-                serialized = json.dumps(items, ensure_ascii=False)
+                if key[0] == 'PHOTO':
+                    photo_digest = key[1]
+                else:
+                    items[0]['file_id'] = key[1]
+                    serialized = json.dumps(items, ensure_ascii=False)
             result = self._db.execute(
-                "UPDATE messages SET outbox_cid=?, attaches=COALESCE(?,attaches) "
+                "UPDATE messages SET outbox_cid=?, outbox_photo_digest=?, attaches=COALESCE(?,attaches) "
                 "WHERE chat_id=? AND local_id=? AND sender=? "
                 "AND outgoing=1 AND server_id IS NULL AND status='pending' AND outbox_cid IS NULL",
-                (cid, serialized, chat_id, local_id, owner))
+                (cid, photo_digest, serialized, chat_id, local_id, owner))
             if result.rowcount != 1:
                 raise ValueError('Outgoing message is no longer pending')
 
@@ -935,8 +965,13 @@ class Store:
         if items != []:
             if not isinstance(items, list) or len(items) != 1 or raw.get('link') is not None:
                 return None
-            key = _media_echo_key(items[0])
+            key = _outgoing_echo_key(items[0])
             if key is None:
+                return None
+            if key[0] == 'PHOTO' and (type(chat_id) is not int or not -(2**63) <= chat_id < 2**63
+                                      or raw.get('status') is not None
+                                      or raw.get('deleted', False) is not False
+                                      or raw.get('removed', False) is not False):
                 return None
         text = raw.get('text', '')
         if not isinstance(text, str) or not text and key is None:
@@ -958,7 +993,11 @@ class Store:
                     or row['sender'] != owner or not row['outgoing'] or not row['local_id']
                     or row['text'] != text or staged.link != link
                     or bool(row['attaches']) != (key is not None)
-                    or not _matches_echo_media(staged.attaches, key)):
+                    or not _matches_echo_media(staged.attaches, key, photo_digest=row['outbox_photo_digest'])):
+                return None
+            if key and key[0] == 'PHOTO' and self._db.execute(
+                    "SELECT 1 FROM messages WHERE chat_id=? AND outbox_cid=? AND server_id<>? LIMIT 1",
+                    (chat_id, cid, raw['id'])).fetchone():
                 return None
             # A partial push without cid may have been cached before a fuller
             # history item. It must not already belong to another local send.
@@ -966,6 +1005,10 @@ class Store:
             if prior is not None:
                 if (prior.local_id or not prior.outgoing or prior.sender != owner or prior.status != 'sent'
                         or prior.outbox_cid not in (None, cid)):
+                    return None
+                if key and key[0] == 'PHOTO' and prior.attaches:
+                    # A cached photo no longer carries proof of its upload. Don't
+                    # combine it with another photo or invalidate a later RPC ACK.
                     return None
                 if (prior.text != text or prior.forwarded is not None
                         or prior.link is not None and prior.link != link
@@ -1017,6 +1060,8 @@ class Store:
             item = items[0]
             if (item.get('_type', upload.get('_type')) != upload.get('_type')
                     or item.get('deleted', False) is not False
+                    or upload.get('_type') == 'PHOTO' and 'photoToken' in item
+                    and item['photoToken'] != upload.get('photoToken')
                     or key is not None and _media_echo_key(item) != key):
                 raise ValueError('Conflicting upload in send acknowledgment')
 
@@ -1034,8 +1079,9 @@ class Store:
             raise ValueError('An unsent local message and a final local status are required')
         with self._lock, self._db:
             cursor = self._db.execute(
-                "UPDATE messages SET status=? WHERE chat_id=? AND local_id=? "
-                "AND server_id IS NULL AND status='pending'", (status, chat_id, local_id))
+                "UPDATE messages SET status=?, outbox_photo_digest=CASE WHEN ?='unknown' "
+                "THEN outbox_photo_digest END WHERE chat_id=? AND local_id=? "
+                "AND server_id IS NULL AND status='pending'", (status, status, chat_id, local_id))
         return cursor.rowcount == 1
 
     def settle_interrupted_messages(self) -> int:
@@ -1122,6 +1168,7 @@ class Store:
                 changes['update_time_ms'] = supplied_version
             if local_id is not None:
                 changes["local_id"] = local_id
+                changes['outbox_photo_digest'] = None
                 if replay and type(raw.get('cid')) is int and 0 < raw['cid'] < 2**63:
                     changes['outbox_cid'] = raw['cid']
             if allow_content and isinstance(raw.get("text"), str):
@@ -1202,7 +1249,7 @@ class Store:
                         self._db.execute('DELETE FROM local_voice_playback WHERE owner_id=? AND chat_id=? '
                                          'AND message_id=? AND attachment_index=?',
                                          (self.cache_owner, chat_id, identity, index))
-                changes['attaches'] = json.dumps([attach.__dict__ for attach in candidate], ensure_ascii=False)
+                changes['attaches'] = _cached_attaches(candidate, changes.get('outgoing', target['outgoing']))
             elif allow_content and 'delayedAttributes' in raw:
                 schedule, schedule_valid, supplied = file_message_schedule(raw)
                 if not schedule_valid:
@@ -1471,6 +1518,10 @@ class Store:
                     or old.update_time_ms is not None and (incoming.update_time_ms is None
                         or incoming.update_time_ms < old.update_time_ms)):
                 return
+            if old.outgoing:
+                for previous, actual in zip(old.attaches, incoming.attaches):
+                    if previous.type == actual.type == 'PHOTO' and previous.token is None:
+                        actual.token = None
             if not any(item.get('_type') in VISUAL_MEDIA_TYPES and item.get('deleted') is True
                        for item in raw['attaches']):
                 if _refresh_signed_photos(old, incoming, raw):

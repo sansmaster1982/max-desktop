@@ -1,7 +1,9 @@
 """Official server-issued, expiring QR challenge and ordinary 2FA prompt."""
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 import time
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
@@ -9,6 +11,16 @@ from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidg
 
 from ..core.qr_login import QrLoginController
 from .async_runner import run_async
+
+
+def _qr_check_code(qr_link: str) -> str:
+    """Match mobile DeviceQrCode exactly, without normalizing the QR contents."""
+    if not re.fullmatch(
+        r'https://max\.ru/:auth/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', qr_link
+    ):
+        return ''
+    digest = hashlib.sha256(('MAXIM QR v1/' + qr_link).encode('ascii')).hexdigest()
+    return f'{digest[:4]} {digest[4:8]}'.upper()
 
 
 def qr_pixmap(qr_link: str) -> QPixmap:
@@ -50,18 +62,29 @@ class QrLoginPanel(QWidget):
         self._clock.timeout.connect(self._tick)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
         self.code = QLabel()
         self.code.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.code.setMinimumSize(280, 280)
+        self.code.setMinimumWidth(280)
         layout.addWidget(self.code)
+        self.check_code = QLabel()
+        self.check_code.setTextFormat(Qt.TextFormat.PlainText)
+        self.check_code.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.check_code.setStyleSheet('font-size:16px; font-weight:700;')
+        self.check_code.hide()
+        layout.addWidget(self.check_code)
         self.status = QLabel('Создайте QR-код для входа на этот компьютер.')
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.status)
-        self.instructions = QLabel('Сканируйте QR сканером в приложении MAX на устройстве, где уже выполнен вход.')
+        self.instructions = QLabel()
+        self.instructions.setTextFormat(Qt.TextFormat.PlainText)
         self.instructions.setWordWrap(True)
+        # Account for wrapping inside the 380 px login card when sizing the panel.
+        self.instructions.setMaximumWidth(360)
         self.instructions.setObjectName('ChatSubtitle')
+        self.instructions.hide()
         layout.addWidget(self.instructions)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
@@ -77,6 +100,16 @@ class QrLoginPanel(QWidget):
         self.refresh_button.clicked.connect(self.refresh)
         layout.addWidget(self.refresh_button)
 
+    def _clear_qr(self):
+        self.code.clear()
+        self.check_code.clear()
+        self._set_qr_visible(False)
+
+    def _set_qr_visible(self, visible):
+        self.code.setVisible(visible)
+        self.check_code.setVisible(visible and bool(self.check_code.text()))
+        self.instructions.setVisible(visible)
+
     def activate(self):
         if not self._active:
             self._active = True
@@ -87,7 +120,7 @@ class QrLoginPanel(QWidget):
         self._generation += 1
         self._poll_timer.stop()
         self._clock.stop()
-        self.code.clear()
+        self._clear_qr()
         self.password.clear()
         controller, self._controller = self._controller, None
         self._busy = False
@@ -102,7 +135,7 @@ class QrLoginPanel(QWidget):
         generation = self._generation
         self._poll_timer.stop()
         self._clock.stop()
-        self.code.clear()
+        self._clear_qr()
         self.password.clear()
         self.password.hide()
         self.password_button.hide()
@@ -129,12 +162,23 @@ class QrLoginPanel(QWidget):
         self._poll_interval = challenge.polling_interval_ms
         try:
             self.code.setPixmap(qr_pixmap(challenge.qr_link))
+            check = _qr_check_code(challenge.qr_link)
         except Exception:
             self._failed(generation, 'Не удалось отобразить QR-код. Создайте новый.')
             return
+        self.check_code.setText(f'Код сверки · {check}' if check else '')
+        self.instructions.setText(
+            'На телефоне откройте официальный MAX или MAXIM со входом по SMS. '
+            '«Настройки» → «Устройства» → «Сканировать QR-код». '
+            'Если коды в MAXIM разные, отмените вход.'
+            if check else
+            'В официальном MAX на телефоне откройте «Настройки» → «Устройства» '
+            'и отсканируйте QR-код для подтверждения входа.'
+        )
         self.refresh_button.setEnabled(True)
         if not self._tick():
             return
+        self.updateGeometry()
         self._clock.start()
         self._poll_timer.start(self._poll_interval)
 
@@ -159,7 +203,7 @@ class QrLoginPanel(QWidget):
         elif state == 'password_required':
             self._clock.stop()
             self._poll_timer.stop()
-            self.code.clear()
+            self._clear_qr()
             hint = result.get('hint')
             self.status.setText('Подтвердите пароль 2FA.' + (f' Подсказка: {hint}' if hint else ''))
             self.password.show()
@@ -169,7 +213,7 @@ class QrLoginPanel(QWidget):
         elif state == 'authorized':
             self._clock.stop()
             self._poll_timer.stop()
-            self.code.clear()
+            self._clear_qr()
             self.password.clear()
             self.password.hide()
             self.password_button.hide()
@@ -195,23 +239,27 @@ class QrLoginPanel(QWidget):
                   on_error=lambda error: self._failed(generation, error))
 
     def _tick(self):
-        # A completed worker may still have its callback queued behind a timer
-        # event. Wait for that result (including passwordChallenge or a newer
-        # server TTL) before applying the old local expiry.
-        if self._busy:
-            return True
-        if self._controller is not None and self._controller.state == 'finishing':
+        if self._controller is not None and self._controller.state in (
+            'finishing', 'password_required', 'authorized', 'closed', 'error'
+        ):
             self._clock.stop()
-            self.code.clear()
+            self._clear_qr()
             self.status.setText('Получаем подтверждение входа…')
             return True
         remaining = math.ceil((self._expires_at_ms - time.time() * 1000) / 1000)
+        # A completed worker may still have its callback queued behind a timer
+        # event. Wait for that result (including passwordChallenge or a newer
+        # server TTL) before discarding the temporary, hidden image and code.
         if remaining <= 0:
+            if self._busy:
+                self._set_qr_visible(False)
+                self.status.setText('Проверяем срок действия QR-кода…')
+                return True
             self._failed(self._generation, 'Срок действия QR-кода истёк. Создайте новый.')
             return False
-        else:
-            self.status.setText(f'Сканируйте QR и подтвердите вход на телефоне. Осталось {remaining} с.')
-            return True
+        self._set_qr_visible(True)
+        self.status.setText(f'Не пересылайте QR-код. Осталось {remaining} с.')
+        return True
 
     def _failed(self, generation, error):
         if not self._alive(generation):
@@ -220,7 +268,7 @@ class QrLoginPanel(QWidget):
         self._poll_timer.stop()
         self._clock.stop()
         self._busy = False
-        self.code.clear()
+        self._clear_qr()
         self.password.clear()
         self.password.hide()
         self.password_button.hide()

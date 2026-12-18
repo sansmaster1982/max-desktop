@@ -1,6 +1,6 @@
-# MAXIM 1.3.0 Beta 3 для Windows x64
+# MAXIM 1.3.0 Beta 4 для Windows x64
 
-**[Скачать MAXIM для Windows x64 (ZIP, 69,5 МБ)](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.zip)** · [7z, 48,2 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-windows-x64.7z) · [Исходники](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/MAXIM-1.3.0-beta.3-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.3/SHA256SUMS.txt)
+**[Скачать MAXIM для Windows x64 (ZIP, 69,5 МБ)](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.4/MAXIM-1.3.0-beta.4-windows-x64.zip)** · [7z, 48,2 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.4/MAXIM-1.3.0-beta.4-windows-x64.7z) · [Исходники](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.4/MAXIM-1.3.0-beta.4-source.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-beta.4/SHA256SUMS.txt)
 
 Распакуйте ZIP или 7z целиком в новую папку и откройте `MAXIM\MAXIM.exe`. Оставьте рядом папку `_internal`.
 

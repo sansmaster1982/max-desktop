@@ -1,6 +1,6 @@
 # Компоненты и происхождение MAXIM
 
-MAXIM 1.3.0 Beta 3 использует системный WebView2. В архив входят Microsoft.Web.WebView2.Core.dll и WebView2Loader.dll из [Microsoft.Web.WebView2 1.0.4314.35](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35). См. [лицензию](third_party_licenses/WebView2/LICENSE.txt) и [уведомления](third_party_licenses/WebView2/NOTICE.txt). Для поддержки формата [Dark Message v1](https://github.com/sansmaster1982/dark-message) используются cryptography, cffi и pycparser. Для чтения QR используется zxing-cpp 3.2.2 ([Apache-2.0](third_party_licenses/python-packages/zxing-cpp/LICENSE)). Лицензии находятся в соответствующих подкаталогах `third_party_licenses/python-packages`.
+MAXIM 1.3.0 Beta 4 использует системный WebView2. В архив входят Microsoft.Web.WebView2.Core.dll и WebView2Loader.dll из [Microsoft.Web.WebView2 1.0.4314.35](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35). См. [лицензию](third_party_licenses/WebView2/LICENSE.txt) и [уведомления](third_party_licenses/WebView2/NOTICE.txt). Для поддержки формата [Dark Message v1](https://github.com/sansmaster1982/dark-message) используются cryptography, cffi и pycparser. Для чтения QR используется zxing-cpp 3.2.2 ([Apache-2.0](third_party_licenses/python-packages/zxing-cpp/LICENSE)). Лицензии находятся в соответствующих подкаталогах `third_party_licenses/python-packages`.
 
 ## Модули звонков MAX
 

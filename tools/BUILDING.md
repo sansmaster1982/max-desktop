@@ -1,6 +1,6 @@
 # Building the public Windows variant
 
-Build MAXIM 1.3.0 Beta 3 from its own clean checkout. Prepare the pinned WebView2 SDK as described in [BUILDING.md](../BUILDING.md). It already includes
+Build MAXIM 1.3.0 Beta 4 from its own clean checkout. Prepare the pinned WebView2 SDK as described in [BUILDING.md](../BUILDING.md). It already includes
 the replacement SVG patterns and notification WAV. Keep personal profiles,
 the external call SDK and experimental call code outside the checkout.
 
