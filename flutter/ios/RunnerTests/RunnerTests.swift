@@ -85,6 +85,24 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(root.resolvingSymlinksInPath().path, inbox.resolvingSymlinksInPath().path)
   }
 
+  func testRereadsMetadataWhenProviderReusesURL() throws {
+    let source = base.appendingPathComponent("incoming.pdf")
+    let batch = try store.begin()
+    try Data([1]).write(to: source)
+    try batch.add(file: source, suggestedName: nil, type: "com.adobe.pdf")
+    try Data([2, 3, 4]).write(to: source)
+    try batch.add(file: source, suggestedName: nil, type: "com.adobe.pdf")
+    try Data().write(to: source)
+    XCTAssertThrowsError(try batch.add(file: source, suggestedName: nil, type: "com.adobe.pdf"))
+    try batch.publish()
+    let items = try store.takePending(into: inbox)
+    let copies = try items.map { item -> Data in
+      let path = try XCTUnwrap(item["path"])
+      return try Data(contentsOf: URL(fileURLWithPath: path))
+    }
+    XCTAssertEqual(copies, [Data([1]), Data([2, 3, 4])])
+  }
+
   func testCancellationLimitAndStaleCleanup() throws {
     let batch = try store.begin()
     for _ in 0..<IncomingShareStore.maxItems {

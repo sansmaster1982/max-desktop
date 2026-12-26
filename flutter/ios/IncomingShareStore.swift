@@ -150,7 +150,11 @@ struct IncomingShareStore {
 
   private static func fileSize(_ url: URL) throws -> Int {
     guard url.isFileURL else { throw Failure.unsupported }
-    let info = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+    // A provider can finish writing or replace a file at a previously inspected
+    // URL. Never reuse a cached size or file type from the previous attempt.
+    var current = url
+    current.removeAllCachedResourceValues()
+    let info = try current.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
     guard info.isSymbolicLink == false, info.isRegularFile == true,
       let size = info.fileSize, size > 0 else { throw Failure.unsupported }
     return size
