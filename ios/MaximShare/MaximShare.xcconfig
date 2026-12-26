@@ -1,0 +1,13 @@
+// Match Runner's version without loading the app's CocoaPods or Flutter engine.
+#include "../Flutter/Generated.xcconfig"
+#include "../Flutter/Version.xcconfig"
+APPLICATION_EXTENSION_API_ONLY = YES
+CODE_SIGN_ENTITLEMENTS = Share.entitlements
+CURRENT_PROJECT_VERSION = $(FLUTTER_BUILD_NUMBER)
+INFOPLIST_FILE = MaximShare/Info.plist
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks
+PRODUCT_BUNDLE_IDENTIFIER = com.sansmaster.maxim.share
+PRODUCT_NAME = $(TARGET_NAME)
+SKIP_INSTALL = YES
+SWIFT_VERSION = 5.0
+TARGETED_DEVICE_FAMILY = 1,2

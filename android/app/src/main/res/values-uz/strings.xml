@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="share_qr_title">QR kodni ulashish</string>
+    <string name="local_messages_channel">Xabarlar</string>
+    <string name="local_messages_text">Yangi xabarlar bor</string>
+</resources>

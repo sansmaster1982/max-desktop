@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="share_qr_title">Compartilhar código QR</string>
+    <string name="local_messages_channel">Mensagens</string>
+    <string name="local_messages_text">Você tem novas mensagens</string>
+</resources>

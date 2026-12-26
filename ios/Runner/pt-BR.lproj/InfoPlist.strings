@@ -1,0 +1,4 @@
+"NSPhotoLibraryUsageDescription" = "O acesso às fotos permite enviar imagens nas conversas.";
+"NSCameraUsageDescription" = "A câmera permite confirmar o login em outro dispositivo por código QR, compartilhar a senha do Dark Message, fazer videochamadas, tirar fotos e gravar vídeos para as conversas.";
+"NSMicrophoneUsageDescription" = "O microfone é usado em chamadas, mensagens de voz e na gravação de áudio dos vídeos para as conversas.";
+"NSContactsUsageDescription" = "O acesso aos contatos permite encontrar pessoas da sua agenda para conversar.";

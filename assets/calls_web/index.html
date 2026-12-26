@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Звонок в MAXIM</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#f6f9ff;background:radial-gradient(ellipse at 50% 30%,#203357,#0d1424 75%);font:16px system-ui,sans-serif;text-align:center}
+#media,.remote{position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+.local{position:fixed;bottom:126px;right:16px;width:min(27vw,145px);max-height:32vh;object-fit:cover;border-radius:18px;transform:scaleX(-1);z-index:1}
+header,footer{position:fixed;left:0;width:100%;padding:20px 12px;z-index:2}
+header{top:0;background:linear-gradient(#0d1424e8,transparent);text-shadow:0 1px 3px #000}
+footer{bottom:0;background:linear-gradient(transparent,#0d1424f5);display:flex;justify-content:center;gap:clamp(10px,4vw,32px)}
+h1{font-size:clamp(21px,6vw,32px);font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:10px 0}
+h1.diagnostic{white-space:normal;overflow-wrap:anywhere}
+small{color:#c4d4f2;font-size:14px}
+#status{font-size:18px;font-variant-numeric:tabular-nums}
+#playback{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2;padding:14px 20px;min-height:48px;width:max-content;max-width:90%;border-radius:24px;background:#e5efff;color:#122948;font:600 16px system-ui;box-shadow:0 2px 12px #0006}
+button{color:inherit;background:none;border:none;font:13px system-ui;padding:0;min-width:68px}
+footer button{flex:1;max-width:150px;overflow-wrap:anywhere;align-self:flex-start}
+button:disabled{opacity:.55}
+svg{display:block;width:54px;height:54px;border-radius:50%;margin:0 auto 7px;background:#32405b;padding:15px;fill:currentColor}
+button[aria-pressed=true] svg{background:white;color:#17243e}
+#end svg{background:#d73349}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main id="media"></main>
+<header>
+<small id="warning">MAXIM · Без защиты Dark Message</small>
+<h1 id="peer">Подготовка</h1>
+<div id="status" role="status">Проверяем модуль звонков…</div>
+</header>
+<button type="button" id="playback" hidden>Включить звук собеседника</button>
+<footer hidden>
+<button id="audio" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 1 1 6 0v7a3 3 0 1 1-6 0zM5 11h2v1a5 5 0 1 0 10 0v-1h2v1a7 7 0 0 1-6 6.93V22h-2v-3.07A7 7 0 0 1 5 12z"/></svg><span id="audioLabel">Выкл. микрофон</span></button>
+<button id="video" aria-pressed="false" hidden disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h13v14H2zM16 10l6-4v12l-6-4z"/></svg><span id="videoLabel">Выкл. видео</span></button>
+<button id="end"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 13Q12 2 23 13l-3 4-5-3v-3q-3-1-6 0v3l-5 3z"/></svg><span id="endLabel">Завершить</span></button>
+</footer>
+<script src="adapter.js"></script>
+<script type="module" src="main.mjs"></script>
+</body>
+</html>

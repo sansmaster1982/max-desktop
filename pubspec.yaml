@@ -1,0 +1,84 @@
+name: maxim_messenger
+description: "Maxim - кросс-платформенный клиент мессенджера MAX"
+publish_to: 'none'
+version: 1.3.0-beta.3+13071
+
+environment:
+  sdk: ^3.7.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  cryptography: 2.7.0
+  crypto: ^3.0.6
+  unorm_dart: ^0.3.1
+  video_player: 2.9.5
+  record: 6.0.0
+
+  # Сеть и протокол
+  msgpack_dart: ^1.0.1
+  http: ^1.2.2
+  mime: ^2.0.0
+
+  # Локальное хранение
+  sqflite: ^2.4.1
+  sqflite_common_ffi: 2.3.6
+  ffi: ^2.1.3
+  url_launcher: ^6.3.2
+  zxing2: ^0.2.3
+  video_player_media_kit: 2.0.0
+  media_kit: 1.2.6
+  media_kit_libs_windows_video: ^1.0.9
+  path_provider: ^2.1.5
+  path: ^1.9.0
+  flutter_secure_storage: ^9.2.2
+  flutter_secure_storage_platform_interface: 1.1.2
+
+  # State management
+  flutter_riverpod: ^2.6.1
+
+  # UI и утилиты
+  intl: '>=0.19.0 <0.21.0'
+  cached_network_image: ^3.4.1
+  flutter_cache_manager: ^3.4.1
+  flutter_svg: ^2.0.16
+  mobile_scanner: 7.0.1
+  qr_flutter: 4.1.0
+  equatable: ^2.0.7
+  logger: ^2.5.0
+  uuid: ^4.5.1
+  device_info_plus: ^11.1.0
+
+  # Выбор файлов и фотографий
+  image_picker: ^1.1.2
+  file_picker: ^8.1.7
+  permission_handler: ^11.3.1
+
+  # Адресная книга
+  flutter_contacts: ^1.1.9+2
+
+dev_dependencies:
+
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.1
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/maxim_icon.png
+    - assets/licenses/DIAL_COUNTRIES.txt
+    - assets/calls_web/
+
+# Иконки приложения: один мастер-PNG (assets/icon/maxim_icon.png) ->
+# все размеры iOS/Android через `dart run flutter_launcher_icons`.
+flutter_launcher_icons:
+  image_path: "assets/icon/maxim_icon.png"
+  android: true
+  ios: true
+  remove_alpha_ios: true
+  min_sdk_android: 21

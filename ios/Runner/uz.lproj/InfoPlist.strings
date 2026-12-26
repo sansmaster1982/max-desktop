@@ -1,0 +1,4 @@
+"NSPhotoLibraryUsageDescription" = "Suratlardan foydalanishga ruxsat chatlarda rasm yuborish uchun kerak.";
+"NSCameraUsageDescription" = "Kamera boshqa qurilmada kirishni QR kod orqali tasdiqlash, Dark Message parolini almashish, videoqo‘ng‘iroqlar qilish hamda chat uchun surat va video olishga kerak.";
+"NSMicrophoneUsageDescription" = "Mikrofon qo‘ng‘iroqlar, ovozli xabarlar va chat uchun video olayotganda ovoz yozish uchun kerak.";
+"NSContactsUsageDescription" = "Kontaktlarga kirish ruxsati telefon daftaringizdagi suhbatdoshlarni topish uchun kerak.";
