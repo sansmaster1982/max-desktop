@@ -1,0 +1,678 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
+import 'package:maxim_messenger/l10n/strings.dart';
+
+import '../core/dark_message.dart';
+import '../core/voice_container.dart';
+import '../data/local/dark_outbox_policy.dart';
+import '../data/local/secure_storage.dart';
+import '../data/max/models/attach.dart';
+import '../data/max/models/chat_preview.dart' show isDarkText;
+import '../data/max/models/message.dart';
+import '../data/max/models/upload_input.dart';
+
+export '../data/max/models/chat_preview.dart' show isDarkText;
+
+bool isDarkFile(MaxAttach file) =>
+    file.fileName?.toLowerCase().endsWith('.darkm') == true;
+
+bool isDarkMessage(MaxMessage m) =>
+    isDarkText(m.text) || m.attaches.any(isDarkFile);
+
+String darkMessagePreview(String text) =>
+    isDarkText(text) ? '🔒 Dark Message' : text;
+
+/// The name is an in-memory label, never a local path for the repository.
+/// Protected audio goes straight from memory into the encrypted document.
+class VoiceInput extends UploadInput {
+  VoiceInput(
+    Uint8List recording, {
+    required this.protected,
+    required int milliseconds,
+  }) : bytes = withoutAdtsConfig(recording),
+       super(
+         path: 'voice.aac',
+         fileName: 'voice.aac',
+         type: MaxAttachType.audio,
+         mimeType: 'audio/aac',
+         durationMs: milliseconds,
+       );
+  final Uint8List bytes;
+  final bool protected;
+}
+
+class DarkChatError implements Exception {
+  const DarkChatError(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+DarkChatError get _changed =>
+    DarkChatError(uiText("Настройки чата изменились. Повторите действие."));
+DarkChatError get _blocked =>
+    DarkChatError(uiText("Отправка заблокирована. Проверьте Dark Message."));
+DarkChatError get _storageError => DarkChatError(
+  uiText("Не удалось проверить настройки Dark Message. Отправка остановлена."),
+);
+
+/// The verifier determines whether encryption is required. An optional
+/// device-local password may unlock that policy, never replace it.
+class DarkChat extends ChangeNotifier {
+  DarkChat({
+    required Future<String> Function() binding,
+    Future<void> Function(String)? holdUnprotected,
+    SecureStorage? desktopStorage,
+    FlutterSecureStorage storage = const FlutterSecureStorage(
+      aOptions: AndroidOptions(encryptedSharedPreferences: true),
+      iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+    ),
+    Future<Directory> Function() cache = getTemporaryDirectory,
+  }) : _binding = binding,
+       _holdUnprotected = holdUnprotected,
+       _desktopStorage = desktopStorage,
+       _storage = storage,
+       _secrets = SecureStorage(storage),
+       _cache = cache {
+    ready = _load();
+  }
+
+  final Future<String> Function() _binding;
+  final Future<void> Function(String)? _holdUnprotected;
+  final SecureStorage? _desktopStorage;
+  DesktopDraft? _draft;
+  final FlutterSecureStorage _storage;
+  final SecureStorage _secrets;
+  final Future<Directory> Function() _cache;
+  late final Future<void> ready;
+  String? _key;
+  String? _verifier;
+  String? _phrase;
+  bool _remembered = false;
+  bool _paused = false;
+  bool _disposed = false;
+  bool _failed = false;
+  bool _changing = false;
+  bool _sending = false;
+  Object _revision = Object();
+  Future<void> _reads = Future.value();
+
+  Object get revision => _revision;
+  bool get available => !_disposed && !_failed && _key != null;
+  bool get failed => _failed;
+  bool get enabled => _verifier != null;
+
+  DesktopDraft? get desktopDraft => available && !enabled ? _draft : null;
+
+  Future<DesktopDraft?> _openDraft(String key) async {
+    if (_desktopStorage != null) return DesktopDraft.open(_desktopStorage, key);
+    return defaultTargetPlatform == TargetPlatform.windows
+        ? DesktopDraft()
+        : null;
+  }
+
+  /// Only read from dispatch's delivery callback, after encryption.
+  String? get deliveryBinding => enabled && _sending ? _key : null;
+  bool get unlocked => _phrase != null && available;
+  bool get remembered => _remembered;
+  bool get canResume => available && !enabled && _paused;
+  final _voiceDurations = <String, int>{};
+  int? voiceDuration(String? name) => unlocked ? _voiceDurations[name] : null;
+  bool get writable => available && (!enabled || unlocked);
+  bool get busy => _sending || _changing;
+
+  String get fingerprint {
+    if (!unlocked) return '';
+    final code = sha256.convert(utf8.encode(_phrase!)).toString().toUpperCase();
+    return '${code.substring(0, 4)} ${code.substring(4, 8)}';
+  }
+
+  bool current(Object revision) => available && identical(revision, _revision);
+
+  void _refresh() {
+    if (_disposed) return;
+    _revision = Object();
+    notifyListeners();
+  }
+
+  static Future<bool> _matches(
+    String key,
+    String verifier,
+    String phrase,
+  ) async {
+    try {
+      return await DarkMessage.decryptText(verifier, phrase) == key;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  DarkChatError _failStorage() {
+    _failed = true;
+    _phrase = null;
+    _remembered = false;
+    _refresh();
+    return _storageError;
+  }
+
+  Future<void> _load() async {
+    try {
+      final key = await _binding();
+      final verifier = await _storage.read(key: key);
+      if (verifier != null && !isDarkText(verifier)) throw _storageError;
+      final saved = await _secrets.readDarkPassword(key);
+      if (saved != null) {
+        if (verifier == null) throw _storageError;
+        final valid = await _matches(key, verifier, saved);
+        if (_disposed) return;
+        // Password verification runs in an isolate. The user may have
+        // signed out or locked the chat while it was running.
+        if (await _binding() != key ||
+            await _storage.read(key: key) != verifier ||
+            await _secrets.readDarkPassword(key) != saved) {
+          throw _storageError;
+        }
+        if (_disposed) return;
+        if (valid) {
+          _phrase = saved;
+          _remembered = true;
+        } else {
+          // A stale password must still allow manual recovery.
+          await _secrets.writeDarkPassword(key, null);
+        }
+      }
+      if (verifier == null) {
+        _paused = await _secrets.readDarkPassword('${key}_paused') != null;
+        _draft = await _openDraft(key);
+      }
+      _verifier = verifier;
+      _key = key;
+    } catch (_) {
+      _failStorage();
+      return;
+    }
+    _refresh();
+  }
+
+  Future<void> _check(Object revision) async {
+    if (!current(revision)) throw _changed;
+    try {
+      if (await _binding() != _key ||
+          await _storage.read(key: _key!) != _verifier ||
+          ((_remembered || !enabled) &&
+              await _secrets.readDarkPassword(_key!) != _phrase)) {
+        throw _storageError;
+      }
+    } catch (_) {
+      throw _failStorage();
+    }
+    if (!current(revision)) throw _changed;
+  }
+
+  void lockForBackground() {
+    if (!unlocked && !_changing) return;
+    _phrase = null;
+    _refresh();
+  }
+
+  /// Clear the screen synchronously, even if secure storage is unavailable.
+  Future<void> lock() async {
+    if (_disposed) return;
+    final forget = _remembered;
+    _remembered = false;
+    lockForBackground();
+    if (!forget) return;
+    _changing = true;
+    try {
+      await _savePassword(_revision, null);
+    } on DarkChatError {
+      // _savePassword already changed the chat to the failed/blocked state.
+    } finally {
+      _changing = false;
+    }
+  }
+
+  // Paused passwords use the same per-account secure namespace (including
+  // logout cleanup), but cannot authorize reads, sends or background retries.
+  Future<void> _savePassword(
+    Object revision,
+    String? password, {
+    bool paused = false,
+  }) async {
+    if (!current(revision)) throw _changed;
+    final key = _key!;
+    final slot = paused ? '${key}_paused' : key;
+    try {
+      await _secrets.writeDarkPassword(slot, password);
+      if (await _secrets.readDarkPassword(slot) != password ||
+          await _binding() != key ||
+          !current(revision)) {
+        throw _storageError;
+      }
+      if (paused) {
+        _paused = password != null;
+      } else {
+        _remembered = password != null;
+      }
+    } catch (_) {
+      if (password != null) {
+        // Undo a partial write, including a lock or sign-out mid-save.
+        try {
+          await _secrets.writeDarkPassword(slot, null);
+        } catch (_) {
+          // Storage is unavailable. Keep the chat blocked.
+        }
+      }
+      throw _failStorage();
+    }
+  }
+
+  Future<void> forgetPaused(Object revision) async {
+    if (!canResume || busy) throw _blocked;
+    _changing = true;
+    try {
+      await _check(revision);
+      await _savePassword(revision, null, paused: true);
+    } finally {
+      _changing = false;
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> resumeEncryption(Object revision) async {
+    if (!canResume || busy) throw _blocked;
+    _changing = true;
+    final String phrase;
+    final String verifier;
+    try {
+      await _check(revision);
+      final key = _key!;
+      final saved = await _secrets.readDarkPassword('${key}_paused');
+      if (saved == null || !current(revision)) throw _changed;
+      final record = jsonDecode(saved) as Map;
+      phrase = record['phrase'] as String;
+      verifier = record['verifier'] as String;
+      if (record['key'] != key ||
+          !isDarkText(verifier) ||
+          !await _matches(key, verifier, phrase) ||
+          await _secrets.readDarkPassword('${key}_paused') != saved ||
+          !current(revision) ||
+          !_paused) {
+        throw _changed;
+      }
+    } finally {
+      _changing = false;
+    }
+    // It is the same authenticated verifier for this binding and password.
+    // Creating another one would run the expensive derivation twice per tap.
+    await _configure(revision, phrase, remember: true, restored: verifier);
+  }
+
+  Future<void> setRemembered(Object revision, bool value) async {
+    if (!unlocked || busy) throw _blocked;
+    _changing = true;
+    try {
+      await _check(revision);
+      await _savePassword(revision, value ? _phrase : null);
+    } finally {
+      _changing = false;
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<String> exportQr(Object revision, String title, String pin) async {
+    if (!unlocked || busy) throw _blocked;
+    await _check(revision);
+    final packet = await DarkChatQr.encode(
+      DarkChatQr.safeTitle(title),
+      _phrase!,
+      pin,
+    );
+    await _check(revision);
+    return packet;
+  }
+
+  /// Unlocking verifies the existing password. Changing or disabling
+  /// protection always requires an already unlocked chat.
+  Future<void> configure(
+    Object revision,
+    String? phrase, {
+    bool remember = false,
+  }) => _configure(revision, phrase, remember: remember);
+
+  Future<void> _configure(
+    Object revision,
+    String? phrase, {
+    required bool remember,
+    String? restored,
+  }) async {
+    if (!current(revision) || busy) throw _changed;
+    if (restored != null && (!canResume || phrase == null)) throw _changed;
+    if (phrase == null && !unlocked) throw _blocked;
+    if (phrase != null &&
+        (phrase.trim().isEmpty || utf8.encode(phrase).length > 131072)) {
+      throw DarkChatError(uiText("Проверьте пароль."));
+    }
+    final binding = _key!;
+    if (!DarkOutboxPolicy.acquire(binding)) {
+      throw DarkChatError(
+        uiText("Дождитесь окончания отправки и повторите действие."),
+      );
+    }
+    _changing = true;
+    try {
+      await _check(revision);
+      final key = _key!;
+      final unlocking = enabled && !unlocked;
+      var verifier = _verifier;
+      if (unlocking) {
+        if (!await _matches(key, verifier!, phrase!)) {
+          throw DarkChatError(
+            uiText("Неверный пароль или повреждены настройки."),
+          );
+        }
+      } else if (restored != null) {
+        verifier = restored;
+      } else {
+        verifier =
+            phrase == null ? null : await DarkMessage.encryptText(key, phrase);
+      }
+      await _check(revision);
+      // Persist the hold before publishing a new verifier. Also do this on
+      // disable for an upgraded chat which has never drained on this version.
+      if (!unlocking && _holdUnprotected != null) {
+        try {
+          await _holdUnprotected(key);
+        } catch (_) {
+          throw DarkChatError(
+            uiText("Не удалось проверить очередь. Настройки не изменены."),
+          );
+        }
+        await _check(revision);
+      }
+      final keep = phrase == null && remember;
+      if (keep) {
+        // Verify the durable copy before removing either active credential.
+        await _savePassword(
+          revision,
+          jsonEncode({'key': key, 'verifier': _verifier!, 'phrase': _phrase!}),
+          paused: true,
+        );
+        await _check(revision);
+      }
+      // An active password without its verifier must always block open sends.
+      if (_remembered && (phrase == null || !remember)) {
+        await _savePassword(revision, null);
+      }
+      if (!unlocking) {
+        try {
+          if (!enabled && _draft != null) {
+            await _draft!.discard();
+            _draft = null;
+            await _check(revision);
+          }
+          await _storage.write(key: key, value: verifier);
+          if (await _storage.read(key: key) != verifier || !current(revision)) {
+            throw _storageError;
+          }
+          // Explicitly disabling a legacy chat-scoped verifier restores the
+          // canonical peer key. Never assume the new scope is unprotected.
+          if (verifier == null) {
+            final resolved = await _binding();
+            if (resolved != key) {
+              if (await _secrets.darkRequired(resolved) || !current(revision)) {
+                throw _storageError;
+              }
+              _key = resolved;
+            }
+            if (keep && resolved != key) {
+              final pausedVerifier = await DarkMessage.encryptText(
+                resolved,
+                _phrase!,
+              );
+              await _savePassword(
+                revision,
+                jsonEncode({
+                  'key': _key,
+                  'verifier': pausedVerifier,
+                  'phrase': _phrase!,
+                }),
+                paused: true,
+              );
+              await _secrets.writeDarkPassword('${key}_paused', null);
+            }
+            _draft = await _openDraft(_key!);
+          }
+          _verifier = verifier;
+        } catch (_) {
+          throw _failStorage();
+        }
+      }
+      if (remember && phrase != null) await _savePassword(revision, phrase);
+      if (!keep && !unlocking) {
+        await _savePassword(revision, null, paused: true);
+      }
+      if (!current(revision)) throw _changed;
+      _phrase = phrase;
+      _refresh();
+    } finally {
+      DarkOutboxPolicy.release(binding);
+      _changing = false;
+    }
+  }
+
+  /// Always call the repository with the prepared values, including on
+  /// offline sends. Check account and policy again *after* expensive work.
+  Future<void> dispatch({
+    required Object revision,
+    required String text,
+    List<UploadInput> inputs = const [],
+    bool ordinaryOnly = false,
+    required Future<void> Function(String, List<UploadInput>) deliver,
+  }) async {
+    if (!current(revision) || busy || !writable) throw _blocked;
+    if (enabled && ordinaryOnly) {
+      throw DarkChatError(
+        uiText("Ответы, пересылка и правка недоступны в Dark Message."),
+      );
+    }
+    final voice = inputs.whereType<VoiceInput>().firstOrNull;
+    final image = inputs.whereType<ClipboardImageInput>().firstOrNull;
+    if (image != null &&
+        (image.protected != enabled ||
+            inputs.length != 1 ||
+            image.bytes.isEmpty ||
+            image.bytes.length > ClipboardImageInput.maxBytes)) {
+      throw _blocked;
+    }
+    if (voice != null &&
+        (voice.protected != enabled ||
+            inputs.length != 1 ||
+            voice.bytes.isEmpty ||
+            voice.bytes.length > DarkMessage.maxFileBytes)) {
+      throw _blocked;
+    }
+    File? temporary;
+    TemporaryUploadInput? prepared;
+    final binding = _key!;
+    if (!DarkOutboxPolicy.beginDelivery(binding)) throw _changed;
+    _sending = true;
+    try {
+      var body = text;
+      var files = inputs;
+      if (enabled) {
+        final phrase = _phrase!;
+        if (text.isNotEmpty && inputs.isNotEmpty) {
+          throw DarkChatError(
+            uiText("Отправьте подпись отдельным сообщением."),
+          );
+        }
+        if (utf8.encode(text).length + 46 > 3072) {
+          throw DarkChatError(
+            uiText("Слишком длинное сообщение. Разделите его на части."),
+          );
+        }
+        try {
+          if (text.isNotEmpty) {
+            body = await DarkMessage.encryptText(text, phrase);
+          }
+          files = [];
+          for (final input in inputs) {
+            if (!current(revision)) throw _changed;
+            files.add(await _protectFile(input, phrase));
+          }
+        } on DarkChatError {
+          rethrow;
+        } catch (_) {
+          throw DarkChatError(
+            uiText("Не удалось зашифровать. Проверьте файл и пароль."),
+          );
+        }
+      } else if (image != null) {
+        await _check(revision);
+        final file = File(
+          p.join((await _cache()).path, 'paste-${const Uuid().v4()}.png'),
+        );
+        await file.create(exclusive: true);
+        temporary = file;
+        await file.writeAsBytes(image.bytes, flush: true);
+        prepared = PastedPhotoInput(file.path);
+        files = [prepared];
+      } else if (voice != null) {
+        await _check(revision);
+        final file = File(
+          p.join((await _cache()).path, 'voice-${const Uuid().v4()}.aac'),
+        );
+        await file.create(exclusive: true);
+        temporary = file;
+        await file.writeAsBytes(voice.bytes, flush: true);
+        prepared = RecordedVoiceInput(
+          path: file.path,
+          durationMs: voice.durationMs,
+        );
+        files = [prepared];
+      }
+      await _check(revision);
+      await deliver(body, files);
+    } finally {
+      _sending = false;
+      DarkOutboxPolicy.endDelivery(binding);
+      if (temporary != null &&
+          prepared?.retained != true &&
+          await temporary.exists()) {
+        await temporary.delete();
+      }
+    }
+  }
+
+  Future<UploadInput> _protectFile(UploadInput input, String phrase) async {
+    final original = p.basename(input.path);
+    final relay = original.toLowerCase().endsWith('.darkm');
+    final data =
+        input is VoiceInput
+            ? input.bytes
+            : input is ClipboardImageInput
+            ? input.bytes
+            : await _readBounded(
+              input.path,
+              relay ? DarkMessage.maxPayloadBytes : DarkMessage.maxFileBytes,
+            );
+    final Uint8List encrypted;
+    if (relay) {
+      await DarkMessage.validateEnvelope(data, phrase);
+      encrypted = data;
+    } else {
+      encrypted = await DarkMessage.encryptDocument(original, data, phrase);
+    }
+    // The uploader persists this path for local playback and retries.
+    final name = 'DM-${const Uuid().v4()}.darkm';
+    final file = File(p.join((await _cache()).path, name));
+    await file.create(exclusive: true);
+    await file.writeAsBytes(encrypted, flush: true);
+    if (!_disposed && input is VoiceInput && input.durationMs != null) {
+      _voiceDurations[name] = input.durationMs!;
+    }
+    return UploadInput(
+      path: file.path,
+      fileName: name,
+      type: MaxAttachType.file,
+      mimeType: 'application/octet-stream',
+    );
+  }
+
+  static Future<Uint8List> _readBounded(String path, int limit) async {
+    final file = File(path);
+    final before = await file.stat();
+    if (before.type != FileSystemEntityType.file || before.size > limit) {
+      throw DarkChatError(uiText("Выберите доступный файл размером до 64 МБ."));
+    }
+    final stream = await file.open();
+    try {
+      final data = await stream.read(before.size);
+      final after = await file.stat();
+      if (data.length != before.size ||
+          after.size != before.size ||
+          after.modified != before.modified) {
+        throw DarkChatError(uiText("Файл изменился. Выберите его снова."));
+      }
+      return data;
+    } finally {
+      await stream.close();
+    }
+  }
+
+  // One expensive password derivation at a time for visible bubbles.
+  Future<String?> reveal(
+    String packet,
+    Object revision,
+    bool Function() visible,
+  ) {
+    final result = _reads.then((_) async {
+      if (!current(revision) || !unlocked || !visible()) return null;
+      try {
+        final plain = await DarkMessage.decryptText(packet, _phrase!);
+        if (current(revision) && visible()) return plain;
+      } catch (_) {
+        // Never render a codec exception, which could contain user data.
+      }
+      return null;
+    });
+    _reads = result.then<void>((_) {});
+    return result;
+  }
+
+  Future<({String name, Uint8List data})> openFile(
+    String path,
+    Object revision, {
+    String? password,
+  }) async {
+    if (!current(revision) || !writable || (password == null && !unlocked)) {
+      throw _blocked;
+    }
+    final payload = await _readBounded(path, DarkMessage.maxPayloadBytes);
+    if (!current(revision)) throw _changed;
+    final document = await DarkMessage.decryptDocument(
+      payload,
+      password ?? _phrase!,
+    );
+    if (!current(revision)) throw _changed;
+    return document;
+  }
+
+  @override
+  void dispose() {
+    _voiceDurations.clear();
+    _disposed = true;
+    _phrase = null;
+    _remembered = false;
+    super.dispose();
+  }
+}

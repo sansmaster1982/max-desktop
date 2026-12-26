@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
+<style>
+  body { margin: 0; background: #101828; }
+  canvas,video { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+<body>
+<script>
+  'use strict';
+  const camera = '__DEVICE__' === 'camera';
+  const player = document.createElement(camera ? 'video' : 'audio');
+  const chunks = [];
+  let stream, url, meter, timer, closed = false;
+
+  function stopInput() {
+    clearTimeout(timer);
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+
+  function closeTest(status) {
+    if (closed) return;
+    closed = true;
+    stopInput();
+    if (meter) meter.close();
+    player.pause();
+    if (camera) player.srcObject = null;
+    if (url) {
+      player.removeAttribute('src');
+      player.load();
+      URL.revokeObjectURL(url);
+    }
+    chunks.length = 0;
+    document.title = status;
+  }
+  const failed = () => closeTest('failed');
+  window.addEventListener('pagehide', failed);
+  player.onerror = failed;
+  document.body.appendChild(player);
+
+  // Live samples only. Recording and playback remain usable without metering.
+  function showWaveform() {
+    const canvas = document.createElement('canvas');
+    const paint = canvas.getContext('2d');
+    meter = new AudioContext();
+    const analyser = meter.createAnalyser();
+    analyser.fftSize = 512;
+    meter.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Uint8Array(analyser.fftSize);
+    document.body.appendChild(canvas);
+    function draw() {
+      paint.clearRect(0, 0, canvas.width, canvas.height);
+      if (!stream) return;
+      analyser.getByteTimeDomainData(samples);
+      paint.beginPath();
+      paint.strokeStyle = '#79dbff';
+      paint.lineWidth = 2;
+      samples.forEach((y, x) => paint.lineTo(x * canvas.width / samples.length, y * canvas.height / 256));
+      paint.stroke();
+      requestAnimationFrame(draw);
+    }
+    draw();
+  }
+
+  async function start() {
+    const input = await navigator.mediaDevices.getUserMedia(
+      camera ? {video: {facingMode: 'user'}} : {audio: true}
+    );
+    stream = input;
+    if (closed) return stopInput();
+    const track = input.getTracks()[0];
+    track.onended = failed;
+    if (camera) {
+      player.muted = true;
+      player.playsInline = true;
+      if (track.getSettings().facingMode !== 'environment') player.style.transform = 'scaleX(-1)';
+      player.srcObject = input;
+      await player.play();
+      if (!closed) {
+        document.title = 'preview';
+        timer = setTimeout(() => closeTest('finished'), 60000);
+      }
+      return;
+    }
+    const recorder = new MediaRecorder(input);
+    recorder.onerror = failed;
+    recorder.ondataavailable = ({data}) => {
+      if (!closed && data.size) chunks.push(data);
+    };
+    recorder.onstop = async () => {
+      stopInput();
+      if (closed || !chunks.length) return failed();
+      try {
+        url = URL.createObjectURL(new Blob(chunks, {type: recorder.mimeType}));
+        chunks.length = 0;
+        player.onended = () => closeTest('finished');
+        player.src = url;
+        await player.play();
+        if (!closed) document.title = 'playing';
+      } catch (_) { failed(); }
+    };
+    recorder.start();
+    document.title = 'recording';
+    timer = setTimeout(() => {
+      if (recorder.state !== 'recording') return failed();
+      recorder.stop();
+      stopInput();
+    }, 5000);
+    try { showWaveform(); } catch (_) { /* Optional audio visualisation. */ }
+  }
+  start().catch(failed);
+</script>

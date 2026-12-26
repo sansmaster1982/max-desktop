@@ -24,7 +24,7 @@ MAXIM передаёт данные для общения в MAX и его сл�
 
 ## Поиск и импорт контактов
 
-Чтобы найти одного человека, можно ввести номер вручную без доступа к адресной книге. Когда вы запускаете поиск в MAX, приложение отправляет сервису этот номер.
+Поиск в MAX доступен без доступа к телефонной книге. При вводе MAXIM ищет среди чатов и контактов, полученных из вашего аккаунта и сохранённых на устройстве. Когда вы запускаете поиск в MAX, сервис получает введённое имя или номер. В результатах видны профили, доступные вашему аккаунту. При подтверждении добавления человека MAX получает идентификатор выбранного профиля. Если вы создаёте контакт в MAX вручную, сервис получает введённые имя, фамилию и номер.
 
 С вашего разрешения MAXIM может искать людей по имени или номеру в контактах iOS. При выборе контакта приложение подставляет его номер в строку поиска. Имя из адресной книги остаётся на устройстве.
 
@@ -98,7 +98,7 @@ When you connect, MAX receives a randomly generated installation ID, the session
 
 ## Contact search and import
 
-You can enter one phone number manually without granting access to your address book. When you start a search on MAX, the app sends that number to the service.
+You can search MAX without granting access to your address book. As you type, MAXIM checks chats and contacts from your account and those stored on this device. When you run a search on MAX, the service receives the name or number you entered. Results include profiles available to your account. When you confirm adding someone, MAX receives the selected profile ID. If you create a MAX contact manually, the service receives the first name, last name and phone number you enter.
 
 With your permission, MAXIM can look up names and numbers in your iOS contacts. Selecting a contact fills in the search field with their number. The name from your address book stays on your device.
 

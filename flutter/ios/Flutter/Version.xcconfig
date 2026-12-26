@@ -1,0 +1,5 @@
+// Keep the three numeric parts of the mobile release. The beta number
+// is distinguished by FLUTTER_BUILD_NUMBER in CFBundleVersion.
+MARKETING_VERSION = 1.3.0
+// CI can override this in the consuming xcconfig for each target separately.
+CODE_SIGN_STYLE = Automatic

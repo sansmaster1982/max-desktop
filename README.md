@@ -1,4 +1,18 @@
-# MAXIM 1.3.0 Beta 4 для Windows x64
+# MAXIM · Стабильная версия 1.3.0 на Flutter
+
+**[Скачать для Windows x64 · ZIP, 38,1 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13071/MAXIM-Flutter-Windows-x64-13071.zip)** · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13071/MAXIM-Flutter-Windows-x64-13071.sha256) · [Выпуск 13071](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.3.0-flutter.13071)
+
+Неофициальный клиент MAX для общения с близкими на компьютере и телефоне. В сборке **13071** можно найти человека ещё до первого сообщения, включить Dark Message с сохранённым паролем и прослушать зашифрованное голосовое прямо в чате. Чтобы переслать файл, щёлкните по нему правой кнопкой мыши или удерживайте на телефоне.
+
+Закройте прежний MAXIM, распакуйте весь ZIP в отдельную папку и запустите **MAXIM.exe**. В настройках проверьте номер **13071**. Не распаковывайте архив поверх версии на Python. Профили двух клиентов хранятся отдельно.
+
+[Инструкция для Windows](flutter/tool/windows-readme.md) · [Что изменилось](flutter/CHANGELOG_RU.md) · [Исходники Flutter для Windows, Android и iOS](flutter/) · [Поддержать проект](#поддержать-проект)
+
+---
+
+# MAXIM на Python · прежняя версия 1.3.0 Beta 4 для Windows x64
+
+Далее приведены загрузки и инструкция для версии на Python. Для актуальной сборки на Flutter используйте [руководство 13071](flutter/README.md).
 
 <img src="maxclient/resources/maxim_icon.png" width="80" height="80" alt="Знак MAXIM">
 

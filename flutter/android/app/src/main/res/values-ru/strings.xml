@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="share_qr_title">Поделиться QR</string>
+    <string name="local_messages_channel">Сообщения</string>
+    <string name="local_messages_text">Есть новые сообщения</string>
+</resources>
