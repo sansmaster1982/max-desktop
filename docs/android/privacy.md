@@ -2,7 +2,7 @@
 
 # Политика конфиденциальности MAXIM для Android
 
-Редакция от 23.12.2026 для MAXIM 1.3.0-beta.3, начиная со сборки 13059. Идентификатор приложения в Google Play — `one.maxim.maxim_messenger.mobile`.
+Редакция от 27.12.2026 для MAXIM 1.3.0-beta.3, начиная со сборки 13070. Идентификатор приложения в Google Play — `one.maxim.maxim_messenger.mobile`.
 
 **MAXIM** — неофициальный клиент мессенджера MAX. Для переписки и звонков вы входите в существующий профиль MAX. MAXIM не создаёт отдельную учётную запись. О том, как сам сервис обрабатывает данные, можно прочитать в [политике конфиденциальности MAX](https://legal.max.ru/pp).
 
@@ -30,7 +30,7 @@
 
 ## Как работают поиск и импорт контактов
 
-Номер можно ввести вручную и найти человека в MAX без доступа к телефонной книге. Если вы разрешили MAXIM читать контакты Android, вам доступны ещё два способа поиска.
+Поиск в MAX доступен без доступа к телефонной книге. При вводе MAXIM ищет среди чатов и контактов, полученных из вашего аккаунта и сохранённых на устройстве. Когда вы запускаете поиск в MAX, сервис получает введённое имя или номер. В результатах видны профили, доступные вашему аккаунту. При подтверждении добавления человека MAX получает идентификатор выбранного профиля. Если вы создаёте контакт в MAX вручную, сервис получает введённые имя, фамилию и номер. Если вы разрешили MAXIM читать контакты Android, вам доступны ещё два способа поиска.
 
 **Поиск на телефоне.** MAXIM запрашивает у Android совпадения по имени или номеру. При выборе записи приложение подставляет номер в поле поиска. Когда вы запускаете поиск в MAX, приложение передаёт этот номер сервису.
 
@@ -95,7 +95,7 @@
 
 # MAXIM for Android Privacy Policy
 
-Revised on 23 December 2026 for MAXIM 1.3.0-beta.3, starting with build 13059. The Google Play application ID is `one.maxim.maxim_messenger.mobile`.
+Revised on 27 December 2026 for MAXIM 1.3.0-beta.3, starting with build 13070. The Google Play application ID is `one.maxim.maxim_messenger.mobile`.
 
 **MAXIM** is an unofficial client for the MAX messaging service. To send messages and make calls, you sign in to your existing MAX account. MAXIM does not create a separate account. The [MAX Privacy Policy](https://legal.max.ru/pp) explains how the service processes your data.
 
@@ -123,7 +123,7 @@ When you change your profile or security settings, MAXIM sends the details you p
 
 ## How contact search and import work
 
-You can enter a phone number manually to find someone on MAX without giving the app access to your address book. If you allow MAXIM to read your Android contacts, you have two additional ways to find people.
+You can search MAX without granting access to your address book. As you type, MAXIM checks chats and contacts from your account and those stored on this device. When you run a search on MAX, the service receives the name or number you entered. Results include profiles available to your account. When you confirm adding someone, MAX receives the selected profile ID. If you create a MAX contact manually, the service receives the first name, last name and phone number you enter. If you allow MAXIM to read your Android contacts, you have two additional ways to find people.
 
 **Search on your phone.** MAXIM asks Android for contacts matching a name or number. When you select an entry, the app fills in the search field with that number. When you start a search on MAX, the app sends the number to the service.
 
