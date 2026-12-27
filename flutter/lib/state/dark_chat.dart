@@ -328,6 +328,9 @@ class DarkChat extends ChangeNotifier {
         throw _storageError;
       }
     } catch (_) {
+      // A background lock may have cleared the phrase during a read.
+      // Cancel the stale operation without invalidating the new revision.
+      if (!current(revision)) throw _changed;
       throw _failStorage();
     }
     if (!current(revision)) throw _changed;

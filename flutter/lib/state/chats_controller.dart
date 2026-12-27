@@ -209,6 +209,8 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
   bool _syncing = false;
   bool _retryOlder = false;
   bool _refreshAfter = false;
+  bool _checkingHead = false;
+  bool _cleared = false;
   bool _failed = false;
   bool _more = false;
   int _generation = 0;
@@ -230,6 +232,7 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
     final generation = ++_generation;
     _syncing = _loadingOlder = _failed = _more = false;
     _retryOlder = _refreshAfter = false;
+    _checkingHead = _cleared = false;
     ref.onDispose(() {
       _generation++;
       _sub?.cancel();
@@ -285,6 +288,38 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
 
   Future<void> syncFromServer({int count = 50}) => _sync(count);
 
+  /// No spinner, history rewrite or pagination reset for an unchanged chat.
+  /// Keep normal pushes/reconnects free to update it while awaiting metadata.
+  Future<void> checkForMissedMessages(bool Function() visible) async {
+    final generation = _generation;
+    bool ready() =>
+        generation == _generation &&
+        !_cleared &&
+        !_syncing &&
+        !_loadingOlder &&
+        !(_failed && _retryOlder) &&
+        state.hasValue &&
+        visible();
+    if (_checkingHead || !ready()) return;
+    _checkingHead = true;
+    try {
+      final repo = await ref.read(messagesRepositoryProvider.future);
+      if (!ready()) return;
+      final head = await repo.latestRemoteMessage(_chatId);
+      if (head == null || !ready()) return;
+      final missing =
+          head.id != null &&
+          head.id != 0 &&
+          !state.requireValue.any((m) => m.id == head.id);
+      if (head.ahead || missing) await syncFromServer();
+    } catch (_) {
+      // A timeout during a background check must not replace the visible
+      // history or the user's manual retry action.
+    } finally {
+      if (generation == _generation) _checkingHead = false;
+    }
+  }
+
   void _finishRequest() {
     if (state.hasValue) state = AsyncData(state.valueOrNull!);
     if (_refreshAfter) {
@@ -300,6 +335,7 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
     }
     final generation = _generation;
     _syncing = true;
+    _cleared = false;
     _retryOlder = false;
     _failed = false;
     final cached = openingCache ?? state.valueOrNull ?? const <MaxMessage>[];
@@ -359,6 +395,8 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
 
   Future<void> clearLocalHistory() async {
     final generation = ++_generation;
+    _cleared = true;
+    _checkingHead = false;
     _syncing = _loadingOlder = _failed = _more = false;
     _retryOlder = _refreshAfter = false;
     _historyLimit = 200;

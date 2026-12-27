@@ -48,7 +48,10 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   }
 
   void _selectChat(int id, String? title) {
-    if (_chat == id) return;
+    if (_chat == id) {
+      _chatKey.currentState?.checkLatestMessage();
+      return;
+    }
     _keyboard.requestFocus();
     setState(() {
       _chat = id;

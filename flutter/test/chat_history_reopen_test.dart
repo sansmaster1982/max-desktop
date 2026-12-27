@@ -54,9 +54,28 @@ class _Messages extends Fake implements MessagesRepository {
   final changes = StreamController<int>.broadcast();
   bool failed = false, more = true, bound = true;
   int syncs = 0;
+  int checks = 0;
+  Completer<void>? delayCheck;
   int older = 0;
   final items = <MaxMessage>[];
   MaxMessage? nextRemote;
+  MaxMessage? pushedReply;
+
+  @override
+  Future<({int? id, int time, bool ahead})?> latestRemoteMessage(
+    int chatId,
+  ) async {
+    checks++;
+    final last = pushedReply ?? nextRemote ?? items.lastOrNull;
+    await delayCheck?.future;
+    return last == null
+        ? null
+        : (
+          id: last.id,
+          time: last.timeMs,
+          ahead: pushedReply != null && nextRemote != null,
+        );
+  }
 
   @override
   Stream<int> get changedChats => changes.stream;
@@ -67,6 +86,8 @@ class _Messages extends Fake implements MessagesRepository {
   @override
   Future<List<MaxMessage>> localHistory(int chatId, {int limit = 200}) async =>
       items.toList();
+  @override
+  Future<void> clearLocalHistory(int chatId) async => items.clear();
   @override
   Future<List<MaxMessage>> syncHistory(int chatId, {int count = 50}) async {
     syncs++;
@@ -85,6 +106,7 @@ class _Messages extends Fake implements MessagesRepository {
       }
       if (nextRemote case final message?) {
         items.add(message);
+        items.sort((a, b) => a.timeMs.compareTo(b.timeMs));
         nextRemote = null;
       }
       changes.add(chatId);
@@ -334,6 +356,164 @@ void main() {
   );
 
   testWidgets(
+    'silent send in the other MAX client is shown without reopening',
+    (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await setup(tester);
+      await showChat(tester);
+      final before = messages.syncs;
+      messages.nextRemote = const MaxMessage(
+        id: 8,
+        timeMs: 2000, // A different server ID can share the previous timestamp.
+        chatId: 42,
+        senderId: 7,
+        direction: MessageDirection.outgoing,
+        text: 'Отправлено из другого клиента',
+      );
+      // No MESSAGE, preview, reconnect or lifecycle event.
+      await tester.pump(const Duration(seconds: 16));
+      await tester.pumpAndSettle();
+      expect(find.text('Отправлено из другого клиента'), findsOneWidget);
+      expect(messages.syncs, before + 1);
+      await tester.pump(const Duration(seconds: 16));
+      await tester.pumpAndSettle();
+      expect(messages.checks, 2);
+      expect(messages.syncs, before + 1);
+    },
+  );
+
+  testWidgets('a quick push reply does not mask an earlier silent send', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await setup(tester);
+    await showChat(tester);
+    messages.nextRemote = const MaxMessage(
+      id: 3,
+      chatId: 42,
+      timeMs: 3000,
+      senderId: 7,
+      direction: MessageDirection.outgoing,
+      text: 'Из MAX до ответа',
+    );
+    messages.pushedReply = _PagedMessages.row(4);
+    messages.items.add(messages.pushedReply!);
+    messages.changes.add(42);
+    await tester.pumpAndSettle();
+    expect(find.text('Из MAX до ответа'), findsNothing);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(find.text('Из MAX до ответа'), findsOneWidget);
+    expect(messages.items.map((m) => m.id), [2, 3, 4]);
+    await tester.pump(const Duration(seconds: 16));
+    expect(messages.syncs, 2);
+  });
+
+  testWidgets('a silent check cannot undo clearing local history', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await setup(tester);
+    await showChat(tester);
+    final scope = ProviderScope.containerOf(nav.currentContext!);
+    messages.nextRemote = _PagedMessages.row(4);
+    messages.delayCheck = Completer<void>();
+    await tester.pump(const Duration(seconds: 16));
+    await scope.read(chatHistoryProvider(42).notifier).clearLocalHistory();
+    messages.delayCheck!.complete();
+    await tester.pump(const Duration(seconds: 30));
+    await tester.pumpAndSettle();
+    expect(messages.items, isEmpty);
+    expect(messages.syncs, 1);
+  });
+
+  testWidgets(
+    'visible Windows chat checks while typing in a different window',
+    (tester) async {
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      lifecycle(AppLifecycleState.resumed);
+      await setup(tester);
+      await showChat(tester);
+      lifecycle(AppLifecycleState.inactive);
+      messages.nextRemote = _PagedMessages.row(4);
+      await tester.pump(const Duration(seconds: 16));
+      await tester.pumpAndSettle();
+      expect(find.text('MAX 4'), findsOneWidget);
+      lifecycle(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 31));
+      expect(messages.checks, 1);
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets('a delayed head check cannot refresh a covered or closed chat', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await setup(tester);
+    await showChat(tester);
+    messages.nextRemote = _PagedMessages.row(4);
+    messages.delayCheck = Completer<void>();
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pump(const Duration(seconds: 16));
+    expect(messages.checks, 1);
+    unawaited(
+      nav.currentState!.push<void>(
+        MaterialPageRoute(builder: (_) => const Scaffold()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    messages.delayCheck!.complete();
+    await tester.pump(const Duration(seconds: 16));
+    expect(messages.checks, 1);
+    expect(messages.syncs, 1);
+    nav.currentState!.pop();
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(messages.syncs, 2);
+    nav.currentState!.pop();
+    await tester.pumpAndSettle();
+    final last = messages.checks;
+    await tester.pump(const Duration(minutes: 1));
+    expect(messages.checks, last);
+  });
+
+  testWidgets(
+    'a pending check does not import another account or race a push',
+    (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await setup(tester);
+      await showChat(tester);
+      final scope = ProviderScope.containerOf(nav.currentContext!);
+      final client = scope.read(maxClientProvider) as _Client;
+      messages.nextRemote = _PagedMessages.row(4);
+      messages.delayCheck = Completer<void>();
+      await tester.pump(const Duration(seconds: 16));
+      expect(messages.checks, 1);
+      messages.items.add(messages.nextRemote!);
+      messages.changes.add(42);
+      await tester.pumpAndSettle();
+      messages.delayCheck!.complete();
+      await tester.pumpAndSettle();
+      expect(messages.syncs, 1);
+      messages.nextRemote = _PagedMessages.row(5);
+      messages.delayCheck = Completer<void>();
+      await tester.pump(const Duration(seconds: 16));
+      expect(messages.checks, 2);
+      client.myProfileId = 9;
+      messages.delayCheck!.complete();
+      await tester.pump(const Duration(seconds: 16));
+      await tester.pumpAndSettle();
+      expect(messages.checks, 2);
+      expect(messages.syncs, 1);
+    },
+  );
+
+  testWidgets(
     'only a real pause refreshes the active chat on a connected socket',
     (tester) async {
       final lifecycle = tester.binding.handleAppLifecycleStateChanged;
@@ -349,6 +529,8 @@ void main() {
       lifecycle(AppLifecycleState.inactive);
       lifecycle(AppLifecycleState.hidden);
       lifecycle(AppLifecycleState.paused);
+      await tester.pump(const Duration(seconds: 45));
+      expect(messages.checks, 0);
       lifecycle(AppLifecycleState.hidden);
       lifecycle(AppLifecycleState.inactive);
       lifecycle(AppLifecycleState.resumed);

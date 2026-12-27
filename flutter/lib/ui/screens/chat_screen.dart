@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -55,6 +56,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
   late final int? _ownerId;
   late final AppLifecycleListener _lifecycle;
   Timer? _previewCheck;
+  Timer? _headCheck;
   bool _wasPaused = false;
   ChatSearchHit? _selection;
 
@@ -130,14 +132,14 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     super.initState();
     _ownerId = ref.read(maxClientProvider).myProfileId;
     _scroll.addListener(_onScroll);
+    _startHeadChecks();
     _lifecycle = AppLifecycleListener(
-      onPause: () {
-        _wasPaused = true;
-        _previewCheck?.cancel();
-      },
+      onHide: _pauseHistory,
+      onPause: _pauseHistory,
       onResume: () {
         if (!_wasPaused) return;
         _wasPaused = false;
+        _startHeadChecks();
         // A short trip to another client may not break the socket.
         if (mounted &&
             _canSync(ModalRoute.of(context)) &&
@@ -165,6 +167,41 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  void _pauseHistory() {
+    _wasPaused = true;
+    _previewCheck?.cancel();
+    _headCheck?.cancel();
+  }
+
+  void _startHeadChecks() {
+    _headCheck?.cancel();
+    _headCheck = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => checkLatestMessage(),
+    );
+  }
+
+  // A new outgoing message created in the original MAX client does not
+  // always produce a push, a preview change or a socket reconnect here.
+  void checkLatestMessage() {
+    bool visible() =>
+        mounted &&
+        !_wasPaused &&
+        (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed ||
+            defaultTargetPlatform == TargetPlatform.windows &&
+                WidgetsBinding.instance.lifecycleState ==
+                    AppLifecycleState.inactive) &&
+        _previewCheck?.isActive != true &&
+        _canSync(ModalRoute.of(context)) &&
+        ref.read(canRefreshChatsProvider);
+    if (!visible()) return;
+    unawaited(
+      ref
+          .read(chatHistoryProvider(widget.chatId).notifier)
+          .checkForMissedMessages(visible),
+    );
+  }
+
   bool _canSync(ModalRoute<dynamic>? route) =>
       route?.isCurrent == true &&
       _ownerId != null &&
@@ -175,6 +212,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   void dispose() {
     _previewCheck?.cancel();
+    _headCheck?.cancel();
     _lifecycle.dispose();
     _composer.dispose();
     _scroll.removeListener(_onScroll);
@@ -708,6 +746,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     ref.listen(connectionStateProvider, (previous, next) {
       if (previous?.valueOrNull != MaxConnectionState.reconnecting ||
           next.valueOrNull != MaxConnectionState.connected ||
+          _wasPaused ||
           !_canSync(route)) {
         return;
       }

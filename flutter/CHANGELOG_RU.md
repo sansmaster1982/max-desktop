@@ -1,3 +1,29 @@
+# MAXIM 1.3.0 · Windows x64 · 13081
+
+[Windows x64 · ZIP, 38,3 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13081/MAXIM-Flutter-Windows-x64-13081.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13081/MAXIM-Flutter-Windows-x64-13081.sha256)
+
+Если вы отправили сообщение из обычного MAX на другом устройстве, MAXIM теперь проверяет, появилось ли оно в открытом чате. Проверка идёт раз в 15 секунд, пока чат на экране. В Windows можно проверить сразу. Для этого ещё раз нажмите на тот же чат в списке.
+
+При повторном запуске в Windows MAXIM показывает уже открытое окно. Если ваш профиль занят другой версией, программа предложит сначала закрыть её. Так две копии не помешают друг другу отправлять сообщения.
+
+Исправили ошибку Dark Message. Если приложение блокировалось во время проверки пароля, в чате могла появиться надпись «Ошибка настроек», а отправка сообщений становилась недоступна.
+
+При обновлении списка чатов вручную MAXIM может догрузить пропущенные сообщения в трёх недавних диалогах за один раз. Если новое сообщение пришло во время загрузки истории, приложение запрашивает историю ещё раз.
+
+## Как обновиться на Windows
+
+Закройте MAXIM. Распакуйте весь архив `MAXIM-Flutter-Windows-x64-13081.zip` в новую папку и запустите **MAXIM.exe**. В настройках проверьте номер сборки **13081**. Если открываете программу через ярлык, укажите в нём новый путь.
+
+В свойствах файла Windows указана версия `1.3.0-beta.3+13081`. У EXE нет подписи Authenticode. Для звонков понадобится Microsoft Edge WebView2 Runtime.
+
+SHA-256 архива `95de7e19f7e7ad5e368cc38a36ee563276bd5d98e30add88fc5aa99557c674c7`.
+
+[Исходный код Flutter](https://github.com/sansmaster1982/max-desktop/tree/v1.3.0-flutter.13081/flutter) · [Тест на iPhone](https://testflight.apple.com/join/CFEaJe8h) · [Как присоединиться к тесту на Android](https://github.com/sansmaster1982/max-desktop#скачать-и-протестировать)
+
+На телефонах обновления выходят отдельно. Номер сборки в TestFlight или Google Play может отличаться от версии для Windows.
+
+---
+
 # MAXIM 1.3.0 · Windows x64 · 13080
 
 [Windows x64 · ZIP, 38,3 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13080/MAXIM-Flutter-Windows-x64-13080.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13080/MAXIM-Flutter-Windows-x64-13080.sha256)

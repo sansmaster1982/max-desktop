@@ -1,5 +1,6 @@
-#include "incoming_share.h"
+﻿#include "incoming_share.h"
 
+#include <sddl.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <string>
@@ -19,6 +20,28 @@ std::wstring Executable() {
   const auto count = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
   return count && count < ARRAYSIZE(path) ? path : L"";
 }
+
+std::wstring UserSid(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+  alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+  DWORD size = 0;
+  const BOOL ok = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+  CloseHandle(token);
+  LPWSTR sid = nullptr;
+  if (!ok || !ConvertSidToStringSidW(
+                 reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid, &sid)) return {};
+  std::wstring result(sid);
+  LocalFree(sid);
+  return result;
+}
+
+struct ProfileHost {
+  std::wstring user;
+  std::wstring executable;
+  HWND same_build = nullptr;
+  HWND other_build = nullptr;
+};
 
 // Only edit our own Explorer shortcut and only after an explicit setting change.
 bool Shortcut(const bool* enable, bool* enabled) {
@@ -82,28 +105,56 @@ bool Decode(const wchar_t* command, flutter::EncodableList* files) {
 
 bool IncomingShare::RelayToRunning() {
   const auto args = GetCommandLineArguments();
-  if (!args.empty() && args.front() != "--maxim-send") return false;
-  const auto exe = Executable();
-  HWND found = nullptr;
+  // The Dart entry point opens the same profile regardless of launch arguments.
+  const bool share = !args.empty() && args.front() == "--maxim-send";
+  ProfileHost host{UserSid(GetCurrentProcess()), Executable()};
+  if (host.user.empty()) {
+    MessageBoxW(nullptr, L"Не удалось определить профиль Windows.", L"MAXIM", MB_ICONERROR);
+    return true;
+  }
+  // All installations use one profile. Reserve it before starting Flutter,
+  // including the interval before the first window can accept Explorer shares.
+  const auto name = L"Local\\MAXIM.Profile." + host.user;
+  HANDLE guard = CreateMutexW(nullptr, FALSE, name.c_str());
+  const bool first = guard && GetLastError() != ERROR_ALREADY_EXISTS;
+  // Older builds publish a window property but do not create the mutex.
   EnumWindows([](HWND candidate, LPARAM param) -> BOOL {
     if (!GetPropW(candidate, kHost)) return TRUE;
+    auto& search = *reinterpret_cast<ProfileHost*>(param);
     DWORD pid = 0;
     GetWindowThreadProcessId(candidate, &pid);
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return TRUE;
     wchar_t other[32768]{};
     DWORD size = ARRAYSIZE(other);
-    const bool match = QueryFullProcessImageNameW(process, 0, other, &size) &&
-                       _wcsicmp(other, Executable().c_str()) == 0;
+    const bool same_user = UserSid(process) == search.user;
+    const bool match = same_user && !search.executable.empty() &&
+                       QueryFullProcessImageNameW(process, 0, other, &size) &&
+                       _wcsicmp(other, search.executable.c_str()) == 0;
     CloseHandle(process);
-    if (!match) return TRUE;
-    *reinterpret_cast<HWND*>(param) = candidate;
+    if (!same_user) return TRUE;
+    if (!match) {
+      search.other_build = candidate;
+      return TRUE;
+    }
+    search.same_build = candidate;
     return FALSE;
-  }, reinterpret_cast<LPARAM>(&found));
-  if (!found || exe.empty()) return false;
+  }, reinterpret_cast<LPARAM>(&host));
+  // The primary process keeps its handle until Windows closes it on exit.
+  if (first && !host.same_build && !host.other_build) return false;
+  if (guard) CloseHandle(guard);
+  const HWND found = host.same_build;
+  if (!found) {
+    // Never send file paths or the command line to another installation.
+    MessageBoxW(nullptr, host.other_build
+        ? L"Открыта другая версия MAXIM. Закройте её и повторите попытку."
+        : L"Профиль MAXIM занят или недоступен. Повторите попытку через несколько секунд.",
+        L"MAXIM", MB_ICONINFORMATION);
+    return true;
+  }
   // Keep one live set of security preferences for this installation.
   // Reopening the shortcut must go through the existing lock screen.
-  if (args.empty()) {
+  if (!share) {
     if (IsIconic(found)) ShowWindowAsync(found, SW_RESTORE);
     SetForegroundWindow(found);
     return true;

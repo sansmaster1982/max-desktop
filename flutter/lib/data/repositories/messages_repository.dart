@@ -154,6 +154,50 @@ class MessagesRepository {
   final _readingOlder = <int>{};
   final _historyRevision = <int, Object>{};
 
+  /// A same-account send on another device can be silent on this socket.
+  /// Read fresh metadata only; never treat a truncated preview as a message.
+  Future<({int? id, int time, bool ahead})?> latestRemoteMessage(
+    int chatId,
+  ) async {
+    final owner = client.myProfileId;
+    final session = client.callSession;
+    final revision = _historyRevision[chatId];
+    bool current() =>
+        !_stopped &&
+        owner != null &&
+        owner > 0 &&
+        owner == client.myProfileId &&
+        session != null &&
+        identical(session, client.callSession) &&
+        revision == _historyRevision[chatId] &&
+        !_inFlightHistory.containsKey(chatId);
+    if (!current()) return null;
+    final chat = await db.chat(chatId);
+    final server = chat?.serverChatId;
+    if (chat == null || server == null || chat.isHidden || !current()) {
+      return null;
+    }
+    if (server == 0 &&
+        (!chat.isSaved || chat.peerUserId != owner || _savedOwner != owner)) {
+      return null;
+    }
+    final head = await client.latestHistoryHead(server);
+    if (head == null || !current()) return null;
+    final after = await db.chat(chatId);
+    if (!current() ||
+        after == null ||
+        after.serverChatId != server ||
+        after.isHidden) {
+      return null;
+    }
+    // A push for the reply can arrive before we learn of our own send.
+    // Only a confirmed history page covers the interval between the two.
+    final range = _history[chatId];
+    final ahead =
+        range == null || range.serverId != server || range.newest < head.time;
+    return (id: head.id, time: head.time, ahead: ahead);
+  }
+
   /// Clearing SQLite also invalidates the page boundary and any pending reply.
   Future<void> clearLocalHistory(int chatId) async {
     _historyRevision[chatId] = Object();
@@ -2288,7 +2332,11 @@ class MessagesRepository {
 
   /// A login contains a page, not the entire account. Only an explicit
   /// server status can hide a row that is outside that page.
-  Future<void> _onSyncedChats(List<dynamic> chats, {Object? expectedSession}) {
+  Future<void> _onSyncedChats(
+    List<dynamic> chats, {
+    Object? expectedSession,
+    Map<int, int>? ownPreviews,
+  }) {
     bool valid() =>
         !_stopped &&
         (expectedSession == null ||
@@ -2343,6 +2391,21 @@ class MessagesRepository {
                   lm['deleted'] != true &&
                   lm['removed'] != true) {
                 media.add(cm);
+                // A manual refresh may be the only notice of a send from
+                // another MAX client. A preview, even with a cid, can be
+                // truncated. Only use its ID to check for a missing row.
+                if (ownPreviews != null &&
+                    row.isDialog &&
+                    lm['sender'] == owner &&
+                    lm['sender'] is int &&
+                    lm['time'] is int &&
+                    lm['time'] == row.lastMessageTimeMs &&
+                    (lm['chatId'] == null || lm['chatId'] == id)) {
+                  final mid = maxWireInt(lm['id']);
+                  if (mid != null && mid != 0 && (id != 0 || lm['id'] is int)) {
+                    ownPreviews[row.id] = mid;
+                  }
+                }
               }
             } catch (e) {
               _log.w('Chat update skipped: ${e.runtimeType}');
@@ -2363,6 +2426,12 @@ class MessagesRepository {
     if (_stopped || client.currentState != MaxConnectionState.connected) {
       throw MaxNotConnected(uiText("Нет соединения"));
     }
+    final session = client.callSession;
+    final owner = client.myProfileId;
+    bool current() =>
+        !_stopped &&
+        owner == client.myProfileId &&
+        identical(session, client.callSession);
     // No local IDs exist on a new device if LOGIN returned no rows and
     // the first list request failed. Pull-to-refresh must retry that page.
     if (_chatPages.retry && canLoadMoreChats) {
@@ -2380,18 +2449,42 @@ class MessagesRepository {
             )
             .toSet()
             .toList();
+    // Only repair a few recent dialogs on pull-to-refresh. Opening a chat
+    // and regular login restoration cover the rest without a request burst.
+    var repairsLeft = 3;
     for (var offset = 0; offset < ids.length; offset += 40) {
-      if (_stopped) return;
+      if (!current()) return;
       final batch = ids.skip(offset).take(40).toList();
       final response = await client.chatInfo(batch);
+      if (!current()) return;
       final rows = response['chats'] ?? response['items'] ?? response['result'];
-      if (rows is List) {
+      if (rows is List && response['error'] == null) {
+        final ownPreviews = <int, int>{};
         await _onSyncedChats(
           rows
               .whereType<Map>()
               .where((row) => batch.contains(row['id']))
               .toList(),
+          expectedSession: session,
+          ownPreviews: repairsLeft > 0 ? ownPreviews : null,
         );
+        // Run outside _serial so a concurrent push or outbox echo can
+        // complete. An older in-flight page need not include the new ID.
+        for (final entry in ownPreviews.entries) {
+          if (repairsLeft == 0) break;
+          if (!current()) return;
+          final id = entry.key;
+          final active = _inFlightHistory[id];
+          if (active != null) await active;
+          if (!current()) return;
+          if (await db.messageById(entry.value) != null ||
+              _historyRevision.containsKey(id) ||
+              !current()) {
+            continue;
+          }
+          repairsLeft--;
+          await syncHistory(id);
+        }
       }
     }
   }

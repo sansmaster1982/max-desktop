@@ -253,6 +253,82 @@ void main() {
 
   for (final type in ['WEB', 'ANDROID', 'IOS']) {
     test(
+      'silent send check uses fresh metadata and no preview text on $type',
+      () async {
+        await start(type: type);
+        final remote = {..._message(8), 'cid': 23};
+        final updated = {
+          ..._chat(),
+          'lastMessage': {...remote, 'text': 'short…'},
+        };
+        wire.metadata = {
+          'chats': [updated],
+        };
+        wire.response = {
+          'chat': updated,
+          'messages': [remote, _message(6)],
+        };
+        final head = await repo.latestRemoteMessage(_local);
+        expect(head, (id: 8008, time: _time + 8000, ahead: true));
+        expect(wire.history, isEmpty);
+        expect(await db.messageById(8008), isNull);
+        await repo.syncHistory(_local, count: 3);
+        expect(wire.history.single, window(8));
+        expect((await db.messageById(8008))?.text, 'message 8');
+        expect(
+          (await db.messageById(8008))?.direction,
+          MessageDirection.outgoing,
+        );
+        expect(await repo.latestRemoteMessage(_local), (
+          id: 8008,
+          time: _time + 8000,
+          ahead: false,
+        ));
+        expect(wire.history, hasLength(1));
+      },
+    );
+
+    test(
+      'refresh restores another client’s send without a push on $type',
+      () async {
+        await start(type: type);
+        await db.insertMessage(
+          const MaxMessage(
+            chatId: _local,
+            senderId: _owner,
+            direction: MessageDirection.outgoing,
+            timeMs: _time + 7000,
+            text: 'Local draft',
+            localId: 'local-only',
+            status: MessageStatus.pending,
+          ),
+          cid: 17,
+        );
+        final remote = {..._message(8), if (type != 'IOS') 'cid': 23};
+        final preview = {
+          ..._chat(),
+          'lastMessage': {...remote, 'text': 'short…'},
+        };
+        wire.metadata = {
+          'chats': [preview],
+        };
+        wire.response = {
+          'chat': preview,
+          'messages': [remote],
+        };
+        await repo.refreshChats();
+        await repo.refreshChats();
+        expect(wire.history.single, {...window(8), 'backward': 50});
+        final rows = await db.messages(_local);
+        expect(rows.map((m) => m.id), [null, 8008]);
+        expect(rows.first.status, MessageStatus.pending);
+        expect(rows.last.direction, MessageDirection.outgoing);
+        expect(rows.last.text, 'message 8');
+        expect((await db.chat(_local))!.unreadCount, 0);
+      },
+    );
+
+    test(
       'complete archive on $type, including own messages from another client',
       () async {
         wire.loginChat = {
@@ -744,6 +820,120 @@ void main() {
     expect(page['marker'], 0);
     expect(page['chats'], [_chat()]);
   });
+
+  test(
+    'refresh links a known local echo and does not request removed or unrelated rows',
+    () async {
+      await start();
+      await db.insertMessage(
+        const MaxMessage(
+          chatId: _local,
+          senderId: _owner,
+          direction: MessageDirection.outgoing,
+          timeMs: _time + 8000,
+          text: 'Local send',
+          localId: 'local-only',
+          status: MessageStatus.pending,
+        ),
+        cid: 17,
+      );
+      for (final hint in [
+        {..._message(8), 'cid': 17},
+        {..._message(10), 'removed': true},
+        {..._message(12), 'chatId': _server + 1},
+      ]) {
+        wire.metadata = {
+          'chats': [
+            {..._chat(), 'lastMessage': hint},
+          ],
+        };
+        await repo.refreshChats();
+      }
+      expect(wire.history, isEmpty);
+      final row = (await db.messages(_local)).single;
+      expect(row.id, 8008);
+      expect(row.text, 'Local send');
+      expect(row.status, MessageStatus.sent);
+    },
+  );
+
+  test(
+    'refresh bounds missing-message repairs across multiple dialogs',
+    () async {
+      await start();
+      final chats = <Map<String, Object?>>[];
+      for (var i = 0; i < 5; i++) {
+        final id = _server + i;
+        final peer = _peer + i;
+        if (i > 0) {
+          await db.upsertChat(
+            MaxChat(
+              id: _local + i,
+              serverChatId: id,
+              peerUserId: peer,
+              nameLocked: true,
+            ),
+          );
+        }
+        final row = {..._message(8 + i * 2), 'chatId': id};
+        final chat = {
+          ..._chat(),
+          'id': id,
+          'participants': {'$_owner': 0, '$peer': 0},
+          'lastMessage': row,
+        };
+        chats.add(chat);
+        wire.replyByChat[id] = {
+          'chat': chat,
+          'messages': [row],
+        };
+      }
+      wire.metadata = {'chats': chats};
+      await repo.refreshChats();
+      expect(wire.history, hasLength(3));
+      await repo.refreshChats();
+      expect(wire.history, hasLength(5));
+      for (var i = 0; i < 5; i++) {
+        expect((await db.messages(_local + i)).single.id, 8008 + i * 2);
+      }
+    },
+  );
+
+  test(
+    'partial optional lastMessage never discards a valid message history',
+    () async {
+      await start();
+      wire.response['chat'] = {
+        ..._chat(),
+        'lastMessage': {..._message(8), 'time': 'bad'},
+      };
+      await repo.syncHistory(_local, count: 3);
+      expect(wire.history, [window(6)]);
+      expect((await db.messages(_local)).last.text, 'message 6');
+      expect(repo.historyFailed(_local), isFalse);
+    },
+  );
+
+  test(
+    'a fresh history snapshot supersedes the LOGIN cursor only for the latest page',
+    () async {
+      await start();
+      wire.response['chat'] = {..._chat(), 'lastMessage': _message(8)};
+      wire.replyByTime[_time + 8000] = [_message(8), _message(7), _message(6)];
+      await repo.syncHistory(_local, count: 3);
+      expect(wire.history, [window(6), window(8)]);
+      expect((await db.messages(_local)).last.text, 'message 8');
+      await repo.loadOlder(_local, count: 3);
+      expect(wire.history, [window(6), window(8), window(6)]);
+      expect((await db.messages(_local)).map((m) => m.id), [
+        8004,
+        8005,
+        8006,
+        8007,
+        8008,
+      ]);
+    },
+  );
 
   test(
     'a repeated WEB push from another session keeps its ID and local draft',

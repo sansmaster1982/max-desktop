@@ -121,6 +121,41 @@ void main() {
   );
 
   test(
+    'A background lock during the send check cancels delivery but allows restore',
+    () async {
+      var lockOnCheck = false;
+      late final DarkChat chat;
+      chat = DarkChat(
+        binding: () async {
+          if (lockOnCheck) chat.lockForBackground();
+          return binding;
+        },
+      );
+      addTearDown(chat.dispose);
+      await chat.ready;
+      await chat.configure(chat.revision, phrase, remember: true);
+      final fingerprint = chat.fingerprint;
+
+      lockOnCheck = true;
+      await expectLater(
+        chat.dispatch(
+          revision: chat.revision,
+          text: 'private',
+          deliver: (_, _) async => fail('Delivered after background lock'),
+        ),
+        blocked,
+      );
+      expect(chat.failed, isFalse);
+      expect(chat.needsRestore, isTrue);
+      await checkBlocked(chat);
+      final resumed = await open();
+      expect(resumed.unlocked, isTrue);
+      expect(resumed.fingerprint, fingerprint);
+    },
+    timeout: timeout,
+  );
+
+  test(
     'Opt-in survives restart and background, manual lock forgets it',
     () async {
       final chat = await open();

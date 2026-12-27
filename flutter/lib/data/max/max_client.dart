@@ -15,6 +15,7 @@ import 'login_chats.dart';
 import 'lz4_block.dart';
 import 'max_codec.dart';
 import 'max_transport.dart';
+import 'models/chat_preview.dart' show isServiceOnly;
 import 'models/contact.dart' show MaxContact, contactPhone;
 import 'models/forward_message.dart';
 import 'models/incoming_message.dart';
@@ -1940,9 +1941,15 @@ class MaxClient {
 
   // The history cursor is a server timestamp in milliseconds. A message ID,
   // a local outgoing draft and the device clock are not valid anchors.
-  Future<int?> _latestMessageTime(int chatId) async {
+  Future<({int? id, int time})?> latestHistoryHead(
+    int chatId, {
+    bool allowLoginSnapshot = false,
+  }) async {
+    final session = callSession;
+    if (session == null) throw const MaxNotConnected('No session');
     Map? snapshot;
-    if (sinceLastLogin < const Duration(seconds: 30) &&
+    if (allowLoginSnapshot &&
+        sinceLastLogin < const Duration(seconds: 30) &&
         _usedLoginAnchors.add(chatId)) {
       final candidates = _lastSyncedChats?.whereType<Map>().where(
         (row) => row['id'] is int && row['id'] == chatId,
@@ -1969,7 +1976,15 @@ class MaxClient {
       }
       snapshot = matches.single;
     }
-    if (snapshot == null || !_matchesHistoryChat(snapshot, chatId)) {
+    if (!identical(session, callSession)) {
+      throw const MaxNotConnected('Session changed');
+    }
+    if (snapshot == null) throw const MaxError('Missing chat metadata');
+    return _historyHead(snapshot, chatId);
+  }
+
+  ({int? id, int time})? _historyHead(Map snapshot, int chatId) {
+    if (!_matchesHistoryChat(snapshot, chatId)) {
       throw const MaxError('Invalid chat metadata');
     }
     final last = snapshot['lastMessage'];
@@ -1982,7 +1997,19 @@ class MaxClient {
     if (time == null || time <= 0 || time >= 8640000000000000) {
       throw const MaxError('Invalid history time');
     }
-    return time;
+    // A service event or tombstone may bound a page, but we deliberately
+    // don't create a visible message row for it.
+    final hidden =
+        last['removed'] == true ||
+        last['deleted'] == true ||
+        last['hidden'] == true ||
+        const {
+          'HIDDEN',
+          'DELETED',
+          'REMOVED',
+        }.contains(last['status']?.toString().toUpperCase()) ||
+        isServiceOnly(last['text'], last['attaches'] ?? last['attachments']);
+    return (id: hidden ? null : maxWireInt(last['id']), time: time);
   }
 
   bool _matchesHistoryChat(Object? row, int chatId) =>
@@ -2009,7 +2036,9 @@ class MaxClient {
   }) async {
     final session = callSession;
     if (session == null) throw const MaxNotConnected('No session');
-    final from = fromTimeMs ?? await _latestMessageTime(chatId);
+    final from =
+        fromTimeMs ??
+        (await latestHistoryHead(chatId, allowLoginSnapshot: true))?.time;
     bool current() => identical(session, callSession);
     if (!current()) throw const MaxNotConnected('Session changed');
     if (from == null) return const [];
@@ -2032,6 +2061,33 @@ class MaxClient {
         (m['chatId'] != null && maxWireInt(m['chatId']) != chatId) ||
         (m['chat'] != null && !_matchesHistoryChat(m['chat'], chatId))) {
       throw const MaxError('Invalid chat history');
+    }
+    final chat = m['chat'];
+    if (fromTimeMs == null && chat is Map) {
+      // A send on another client can occur between LOGIN/chatInfo and
+      // this backward-only read. Follow a newer server cursor once. The
+      // preview itself must never become a message, or reset older pages.
+      ({int? id, int time})? head;
+      try {
+        head = _historyHead(chat, chatId);
+      } on MaxError {
+        // Optional metadata does not invalidate the messages array.
+      }
+      final tip = head;
+      if (tip != null &&
+          tip.time > from &&
+          !msgs.whereType<Map>().any(
+            (row) =>
+                maxWireInt(row['time']) == tip.time &&
+                (tip.id == null || maxWireInt(row['id']) == tip.id),
+          )) {
+        final latest = await chatHistory(
+          chatId,
+          fromTimeMs: tip.time,
+          count: count,
+        );
+        if (latest.isNotEmpty) return latest;
+      }
     }
     return msgs.whereType<Map>().map(_asMap).toList(growable: false);
   }

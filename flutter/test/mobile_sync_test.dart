@@ -20,6 +20,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 /// are the same ones used after a mobile LOGIN.
 class _SyncClient extends Fake implements MaxClient {
   @override
+  final Object callSession = Object();
+  @override
   int? myProfileId = 7;
   @override
   MaxConnectionState currentState = MaxConnectionState.disconnected;
