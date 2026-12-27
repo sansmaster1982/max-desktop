@@ -13,8 +13,8 @@ MAXIM работает с вашим аккаунтом MAX. В этом бес�
 | Устройство | Установка | Доступ |
 | --- | --- | --- |
 | Windows x64 | [Скачать ZIP, 38,3 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13081/MAXIM-Flutter-Windows-x64-13081.zip) | [Сборка 13081](https://github.com/sansmaster1982/max-desktop/releases/tag/v1.3.0-flutter.13081) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13081/MAXIM-Flutter-Windows-x64-13081.sha256) |
-| Android | [Вступить в тест Google Play](https://play.google.com/apps/testing/one.maxim.maxim_messenger.mobile) | По приглашению |
-| iPhone | [Открыть MAXIM в TestFlight](https://testflight.apple.com/join/CFEaJe8h) | Тест по открытой ссылке |
+| Android | [Вступить в тест Google Play](https://play.google.com/apps/testing/one.maxim.maxim_messenger.mobile) | Сборка 13080 · По приглашению |
+| iPhone | [Открыть MAXIM в TestFlight](https://testflight.apple.com/join/CFEaJe8h) | Сборка 13081 · По открытой ссылке |
 
 ## Как установить на телефон
 
@@ -30,11 +30,15 @@ MAXIM работает с вашим аккаунтом MAX. В этом бес�
 2. На iPhone откройте [приглашение MAXIM](https://testflight.apple.com/join/CFEaJe8h).
 3. Нажмите «Принять», затем «Установить». Если MAXIM уже есть, откройте его в TestFlight и нажмите «Обновить».
 
-Для телефона выбирайте ссылку своего магазина. В разделе Releases на GitHub лежит ZIP для Windows. Номера сборок на разных устройствах могут отличаться.
+Для обновления на телефоне откройте Google Play или TestFlight. ZIP в этом выпуске предназначен для Windows x64.
 
 **Windows x64.** Закройте предыдущую версию, распакуйте весь архив в новую папку и запустите `MAXIM.exe`. [Инструкция для Windows](flutter/tool/windows-readme.md)
 
-## Что изменилось в версии 1.3.0 (13081)
+## Android 13080 в Google Play
+
+В 13080 на Android исправили синхронизацию с MAX. Сообщения, которые раньше были видны только в списке чатов, теперь появляются и в переписке. Чтобы переслать сразу несколько сообщений и файлов, удерживайте одно из них, отметьте остальные кружками слева и нажмите «Переслать».
+
+## Что изменилось в 13081 для Windows и iPhone
 
 Если вы отправили сообщение из обычного MAX на другом устройстве, MAXIM теперь проверяет, появилось ли оно в открытом чате. Проверка идёт раз в 15 секунд, пока чат на экране. В Windows можно проверить сразу. Для этого ещё раз нажмите на тот же чат в списке.
 
@@ -98,6 +102,8 @@ MAXIM хранит на устройстве отдельную базу для 
 Текущая версия на Flutter находится в ветке [main](https://github.com/sansmaster1982/max-desktop/tree/main/flutter). У всех трёх платформ [общий код приложения](flutter/lib/).
 
 [Windows](flutter/windows/) · [Android](flutter/android/) · [iOS и Swift](flutter/ios/Runner/)
+
+[Исходники Android 13080](https://github.com/sansmaster1982/max-desktop/tree/v1.3.0-flutter.13080/flutter) · [Исходники iPhone и Windows 13081](https://github.com/sansmaster1982/max-desktop/tree/v1.3.0-flutter.13081/flutter)
 
 Ветка [refactor](https://github.com/sansmaster1982/max-desktop/tree/refactor) хранит более раннюю сборку 13071.
 
