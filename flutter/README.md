@@ -6,6 +6,8 @@
 
 [Windows x64 · ZIP, 38,3 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13081/MAXIM-Flutter-Windows-x64-13081.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13081/MAXIM-Flutter-Windows-x64-13081.sha256) · [Что изменилось](CHANGELOG_RU.md) · [Инструкция](GUIDE_RU.md) · [Выпуски для Windows](https://github.com/sansmaster1982/max-desktop/releases)
 
+[Установка на Android и iPhone](../README.md#как-установить-на-телефон) · [Все функции](../README.md#что-можно-делать-в-maxim) · [Файлы и пересылка](../README.md#фото-видео-аудио-и-документы) · [Данные и кэш](../README.md#данные-и-кэш)
+
 ## Первые шаги
 
 - **На компьютере** скачайте ZIP с пометкой Flutter Windows x64. Распакуйте его в отдельную папку, оставьте рядом с MAXIM.exe все файлы из архива и запустите программу.
