@@ -206,7 +206,20 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
   StreamSubscription? _sub;
   late int _chatId;
   bool _loadingOlder = false;
+  bool _syncing = false;
+  bool _retryOlder = false;
+  bool _refreshAfter = false;
+  bool _failed = false;
+  bool _more = false;
+  int _generation = 0;
+  int _read = 0;
   int _historyLimit = 200;
+
+  bool get syncing => _syncing;
+  bool get historyFailed => _failed;
+  Future<void> retryHistory() => _retryOlder ? loadOlder() : syncFromServer();
+  bool get hasEarlier =>
+      _more || (state.valueOrNull?.length ?? 0) >= _historyLimit;
 
   /// Истинно пока идёт догрузка более старых сообщений — UI рисует спиннер.
   bool get isLoadingOlder => _loadingOlder;
@@ -214,25 +227,35 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
   @override
   Future<List<MaxMessage>> build(int chatId) async {
     _chatId = chatId;
+    final generation = ++_generation;
+    _syncing = _loadingOlder = _failed = _more = false;
+    _retryOlder = _refreshAfter = false;
+    ref.onDispose(() {
+      _generation++;
+      _sub?.cancel();
+    });
     final repo = await ref.watch(messagesRepositoryProvider.future);
+    if (generation != _generation) return const [];
     final chatsRepo = await ref.watch(chatsRepositoryProvider.future);
+    if (generation != _generation) return const [];
     _sub?.cancel();
     _sub = repo.changedChats.where((c) => c == chatId).listen((_) => _reload());
-    ref.onDispose(() => _sub?.cancel());
     final peerHint = ref.read(dialogPeerHintProvider(chatId));
     await chatsRepo.ensureExists(chatId, peerUserId: peerHint);
     final local = await repo.localHistory(chatId, limit: _historyLimit);
-    if (local.isEmpty) {
-      unawaited(repo.syncHistory(chatId, count: 50));
-    } else {
-      unawaited(repo.syncHistory(chatId, count: 30));
+    if (generation == _generation) {
+      unawaited(_sync(50, openingCache: local));
     }
     return local;
   }
 
   Future<void> _reload() async {
+    final generation = _generation;
+    final read = ++_read;
     final repo = await ref.read(messagesRepositoryProvider.future);
-    state = AsyncData(await repo.localHistory(_chatId, limit: _historyLimit));
+    if (generation != _generation) return;
+    final rows = await repo.localHistory(_chatId, limit: _historyLimit);
+    if (generation == _generation && read == _read) state = AsyncData(rows);
   }
 
   Future<void> send(
@@ -260,9 +283,72 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
     );
   }
 
-  Future<void> syncFromServer({int count = 50}) async {
-    final repo = await ref.read(messagesRepositoryProvider.future);
-    await repo.syncHistory(_chatId, count: count);
+  Future<void> syncFromServer({int count = 50}) => _sync(count);
+
+  void _finishRequest() {
+    if (state.hasValue) state = AsyncData(state.valueOrNull!);
+    if (_refreshAfter) {
+      _refreshAfter = false;
+      unawaited(syncFromServer());
+    }
+  }
+
+  Future<void> _sync(int count, {List<MaxMessage>? openingCache}) async {
+    if (_syncing || _loadingOlder) {
+      _refreshAfter = true;
+      return;
+    }
+    final generation = _generation;
+    _syncing = true;
+    _retryOlder = false;
+    _failed = false;
+    final cached = openingCache ?? state.valueOrNull ?? const <MaxMessage>[];
+    if (openingCache == null && state.hasValue) state = AsyncData(cached);
+    try {
+      final repo = await ref.read(messagesRepositoryProvider.future);
+      if (generation != _generation) return;
+      var page = await repo.syncHistory(_chatId, count: count);
+      // A recent push may already be cached above a much older conversation.
+      // Bridge toward the nearest confirmed row at or below the first page,
+      // without downloading a whole archive just because the chat was opened.
+      int? target;
+      int? previous;
+      for (var extra = 0; generation == _generation; extra++) {
+        _more = repo.hasEarlier(_chatId);
+        _failed = repo.historyFailed(_chatId);
+        if (_failed ||
+            !_more ||
+            _refreshAfter ||
+            extra >= 2 ||
+            cached.isEmpty ||
+            page.isEmpty) {
+          break;
+        }
+        final oldest = page
+            .map((m) => m.timeMs)
+            .reduce((a, b) => a < b ? a : b);
+        target ??=
+            cached.reversed
+                .where((m) => (m.id ?? 0) != 0 && m.timeMs <= oldest)
+                .firstOrNull
+                ?.timeMs;
+        if (target == null ||
+            oldest <= target ||
+            (previous != null && oldest >= previous)) {
+          break;
+        }
+        previous = oldest;
+        _retryOlder = true;
+        page = await repo.loadOlder(_chatId, count: count);
+      }
+    } catch (_) {
+      if (generation == _generation) _failed = true;
+    } finally {
+      if (generation == _generation) {
+        _syncing = false;
+        _finishRequest();
+      }
+    }
   }
 
   /// Открыть результат поиска из локального кэша без запроса к серверу.
@@ -271,27 +357,52 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
     await _reload();
   }
 
+  Future<void> clearLocalHistory() async {
+    final generation = ++_generation;
+    _syncing = _loadingOlder = _failed = _more = false;
+    _retryOlder = _refreshAfter = false;
+    _historyLimit = 200;
+    final repo = await ref.read(messagesRepositoryProvider.future);
+    if (generation != _generation) return;
+    await repo.clearLocalHistory(_chatId);
+    if (generation == _generation) await _reload();
+  }
+
   /// Подтянуть более старые сообщения. UI вызывает при скролле вверх.
   Future<void> loadOlder({int count = 50}) async {
-    if (_loadingOlder) return;
+    if (_loadingOlder || _syncing || !hasEarlier) return;
+    final generation = _generation;
     _loadingOlder = true;
+    _retryOlder = true;
+    _failed = false;
     // Перерисуем, чтобы показать спиннер сверху.
     if (state is AsyncData<List<MaxMessage>>) {
       state = AsyncData(state.value ?? const []);
     }
     try {
       final repo = await ref.read(messagesRepositoryProvider.future);
+      if (generation != _generation) return;
       final before = state.valueOrNull?.length ?? 0;
-      if (before + count > _historyLimit) _historyLimit = before + count;
-      final cached = await repo.localHistory(_chatId, limit: _historyLimit);
-      if (cached.length <= before) {
-        await repo.loadOlder(_chatId, count: count);
+      if (before + count > _historyLimit) {
+        _historyLimit = before + count;
+        // Show cached rows even if the request is slow or fails. They can
+        // predate an unsynced interval, so still advance the server cursor.
+        await _reload();
+        if (generation != _generation) return;
       }
-      await _reload();
+      if (_more) {
+        await repo.loadOlder(_chatId, count: count);
+        if (generation != _generation) return;
+        _more = repo.hasEarlier(_chatId);
+        _failed = repo.historyFailed(_chatId);
+        await _reload();
+      }
+    } catch (_) {
+      if (generation == _generation) _failed = true;
     } finally {
-      _loadingOlder = false;
-      if (state is AsyncData<List<MaxMessage>>) {
-        state = AsyncData(state.value ?? const []);
+      if (generation == _generation) {
+        _loadingOlder = false;
+        _finishRequest();
       }
     }
   }

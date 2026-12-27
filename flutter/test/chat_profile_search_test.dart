@@ -101,6 +101,11 @@ class _Messages extends Fake implements MessagesRepository {
   Stream<int> get changedChats => const Stream.empty();
 
   @override
+  bool hasEarlier(int chatId) => false;
+  @override
+  bool historyFailed(int chatId) => false;
+
+  @override
   Future<List<MaxMessage>> localHistory(int chatId, {int limit = 200}) =>
       db.messages(chatId, limit: limit);
 

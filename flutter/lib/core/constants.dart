@@ -29,6 +29,7 @@ class MaxOp {
   static const int chatInfo = 48;
   static const int chatHistory = 49;
   static const int chatMedia = 51;
+  static const int chatsList = 53;
   static const int sendMessage = 64;
   static const int typing = 65;
   static const int editMessage = 67;

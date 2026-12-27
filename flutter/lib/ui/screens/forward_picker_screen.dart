@@ -24,8 +24,8 @@ class ForwardPickerScreen extends ConsumerStatefulWidget {
     this.attachmentCount = 0,
     required this.sourceChatId,
     required this.sourceRevision,
-  }) : share = null,
-       messageId = 0,
+    this.share,
+  }) : messageId = 0,
        messageIds = List<int>.unmodifiable({...messageIds});
 
   const ForwardPickerScreen.share({

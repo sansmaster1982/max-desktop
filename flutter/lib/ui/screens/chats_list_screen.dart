@@ -6,6 +6,7 @@ import 'package:maxim_messenger/l10n/strings.dart';
 import '../../data/max/models/chat.dart';
 import '../../data/max/models/contact.dart';
 import '../../data/repositories/contacts_repository.dart' show isPeopleQuery;
+import '../../data/repositories/messages_repository.dart';
 import '../../state/chats_controller.dart';
 import '../../state/connection_controller.dart';
 import '../../state/contacts_controller.dart';
@@ -76,6 +77,8 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
   final _selectedTab = GlobalKey();
   double _swipe = 0;
   int _lastSearchRequest = 0;
+  Object? _loadingPage;
+  Object? _failedPage;
 
   @override
   void didChangeDependencies() {
@@ -184,6 +187,37 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
           ),
         ),
       );
+    }
+  }
+
+  Future<void> _moreChats(MessagesRepository repo) async {
+    if (!repo.canLoadMoreChats || !ref.read(canRefreshChatsProvider)) return;
+    final session = repo.client.callSession;
+    if (session == null || identical(session, _loadingPage)) return;
+    setState(() {
+      _loadingPage = session;
+      _failedPage = null;
+    });
+    try {
+      // The first page can exactly repeat LOGIN. In that case advance once
+      // so the first tap (or reaching the end) reveals older conversations.
+      final before = ref.read(chatsListProvider).valueOrNull?.length;
+      final more = await repo.loadMoreChats();
+      if (mounted && more && identical(session, repo.client.callSession)) {
+        await ref.read(chatsListProvider.notifier).refresh();
+        if (mounted &&
+            identical(session, repo.client.callSession) &&
+            ref.read(canRefreshChatsProvider) &&
+            ref.read(chatsListProvider).valueOrNull?.length == before) {
+          await repo.loadMoreChats();
+        }
+      }
+    } catch (_) {
+      if (mounted && identical(session, _loadingPage)) _failedPage = session;
+    } finally {
+      if (mounted && identical(session, _loadingPage)) {
+        setState(() => _loadingPage = null);
+      }
     }
   }
 
@@ -609,7 +643,20 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
       ),
     );
 
-    return CustomScrollView(
+    final repo =
+        selected == 'all' &&
+                _query.isEmpty &&
+                !_searching &&
+                ref.read(canRefreshChatsProvider) &&
+                ref.exists(messagesRepositoryProvider)
+            ? ref.read(messagesRepositoryProvider).valueOrNull
+            : null;
+    final page = repo != null && repo.canLoadMoreChats ? repo : null;
+    final loading =
+        page != null && identical(page.client.callSession, _loadingPage);
+    final failed =
+        page != null && identical(page.client.callSession, _failedPage);
+    final results = CustomScrollView(
       key:
           _query.isEmpty
               ? PageStorageKey((selected, true))
@@ -681,7 +728,7 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
             separatorBuilder: divider,
             itemBuilder: (_, i) => _ChatTile(chat: visible[i]),
           )
-        else if (people.isEmpty)
+        else if (people.isEmpty && page == null)
           SliverFillRemaining(
             hasScrollBody: false,
             child:
@@ -705,7 +752,41 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                       onSearchContacts: _query.isEmpty ? null : _searchContacts,
                     ),
           ),
+        if (page != null)
+          SliverToBoxAdapter(
+            child: Center(
+              child:
+                  loading
+                      ? const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: CircularProgressIndicator(),
+                      )
+                      : TextButton.icon(
+                        onPressed: () => _moreChats(page),
+                        icon: Icon(failed ? Icons.refresh : Icons.expand_more),
+                        label: Text(
+                          failed
+                              ? uiText('Загрузить чаты ещё раз')
+                              : uiText('Загрузить ещё чаты'),
+                        ),
+                      ),
+            ),
+          ),
       ],
+    );
+    return NotificationListener<ScrollUpdateNotification>(
+      onNotification: (event) {
+        if (page != null &&
+            !loading &&
+            !failed &&
+            event.depth == 0 &&
+            (event.scrollDelta ?? 0) > 0 &&
+            event.metrics.extentAfter < 160) {
+          _moreChats(page);
+        }
+        return false;
+      },
+      child: results,
     );
   }
 }

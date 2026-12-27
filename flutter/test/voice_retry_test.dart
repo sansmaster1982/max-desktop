@@ -33,7 +33,7 @@ class _Client extends Fake implements MaxClient {
   @override
   Future<List<Map<String, dynamic>>> chatHistory(
     int chatId, {
-    int fromId = 0,
+    int? fromTimeMs,
     int count = 50,
   }) async => history;
 

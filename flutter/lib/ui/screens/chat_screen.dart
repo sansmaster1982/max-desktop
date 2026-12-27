@@ -12,6 +12,7 @@ import '../../data/max/models/attach.dart';
 import '../../data/max/models/chat.dart';
 import '../../data/max/models/forward_message.dart';
 import '../../data/max/models/message.dart';
+import '../../data/max/models/upload_input.dart';
 import '../../data/repositories/messages_repository.dart'
     show VoiceRecordingMissing;
 import '../../data/repositories/retry_file.dart' show RetryFileMissing;
@@ -52,11 +53,18 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
   final _composer = FocusNode();
   final _scroll = ScrollController(keepScrollOffset: false);
   late final int? _ownerId;
+  late final AppLifecycleListener _lifecycle;
+  Timer? _previewCheck;
+  bool _wasPaused = false;
   ChatSearchHit? _selection;
 
   final _marked = <Key>{};
   Object? _markRevision;
   bool _sendingHere = false;
+  bool _forwardingSelection = false;
+  void _setForwarding(bool value) {
+    if (mounted) setState(() => _forwardingSelection = value);
+  }
 
   Future<void> _sendHere(List<MessageMedia> files, Object revision) async {
     final dark = ref.read(darkChatProvider(widget.chatId));
@@ -122,10 +130,52 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     super.initState();
     _ownerId = ref.read(maxClientProvider).myProfileId;
     _scroll.addListener(_onScroll);
+    _lifecycle = AppLifecycleListener(
+      onPause: () {
+        _wasPaused = true;
+        _previewCheck?.cancel();
+      },
+      onResume: () {
+        if (!_wasPaused) return;
+        _wasPaused = false;
+        // A short trip to another client may not break the socket.
+        if (mounted &&
+            _canSync(ModalRoute.of(context)) &&
+            ref.read(canRefreshChatsProvider)) {
+          unawaited(
+            ref
+                .read(chatHistoryProvider(widget.chatId).notifier)
+                .syncFromServer(),
+          );
+        }
+      },
+    );
+    // A previously opened chat keeps its Riverpod controller, so build()
+    // won't run again after an offline visit or a missed LOGIN.
+    final history = chatHistoryProvider(widget.chatId);
+    if (ref.exists(history)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            ref.read(history).hasValue &&
+            _canSync(ModalRoute.of(context)) &&
+            ref.read(canRefreshChatsProvider)) {
+          unawaited(ref.read(history.notifier).syncFromServer());
+        }
+      });
+    }
   }
+
+  bool _canSync(ModalRoute<dynamic>? route) =>
+      route?.isCurrent == true &&
+      _ownerId != null &&
+      ref.read(maxClientProvider).myProfileId == _ownerId &&
+      ref.read(sessionProvider).status == SessionStatus.signedIn &&
+      !ref.read(chatHistoryProvider(widget.chatId)).isLoading;
 
   @override
   void dispose() {
+    _previewCheck?.cancel();
+    _lifecycle.dispose();
     _composer.dispose();
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
@@ -138,8 +188,8 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     final pos = _scroll.position;
     if (pos.pixels >= pos.maxScrollExtent - 80) {
       final ctrl = ref.read(chatHistoryProvider(widget.chatId).notifier);
-      if (!ctrl.isLoadingOlder) {
-        ctrl.loadOlder();
+      if (!ctrl.isLoadingOlder && !ctrl.historyFailed && ctrl.hasEarlier) {
+        unawaited(ctrl.loadOlder());
       }
     }
   }
@@ -349,6 +399,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     if (!more &&
         anchor == null &&
         _canSelect(m, dark) &&
+        !packet &&
         DesktopPane.maybeOf(context) == null) {
       _mark(m, revision);
       return;
@@ -409,7 +460,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
           Icons.mark_chat_unread_outlined,
           uiText("Отметить непрочитанным"),
         ),
-      if (desktop && _canSelect(m, dark))
+      if ((desktop || packet || !more) && _canSelect(m, dark))
         ('select', Icons.check_circle_outline_rounded, uiText("Выбрать")),
     ];
     final String? action;
@@ -657,15 +708,61 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     ref.listen(connectionStateProvider, (previous, next) {
       if (previous?.valueOrNull != MaxConnectionState.reconnecting ||
           next.valueOrNull != MaxConnectionState.connected ||
-          route?.isCurrent != true ||
-          _ownerId == null ||
-          ref.read(maxClientProvider).myProfileId != _ownerId ||
-          ref.read(sessionProvider).status != SessionStatus.signedIn ||
-          ref.read(chatHistoryProvider(widget.chatId)).isLoading) {
+          !_canSync(route)) {
         return;
       }
       unawaited(ctrl.syncFromServer());
     });
+    // A contact may be opened before the server supplies its dialog ID.
+    // A late binding can arrive with only a text preview and no push.
+    ref.listen(
+      chatsListProvider.select(
+        (v) => v.valueOrNull?.where((c) => c.id == widget.chatId).firstOrNull,
+      ),
+      (previous, next) {
+        if (next == null ||
+            next.isHidden ||
+            next.serverChatId == null ||
+            _wasPaused ||
+            !_canSync(route) ||
+            !ref.read(canRefreshChatsProvider)) {
+          return;
+        }
+        if (next.serverChatId != previous?.serverChatId) {
+          _previewCheck?.cancel();
+          if (!ctrl.syncing) unawaited(ctrl.syncFromServer());
+          return;
+        }
+        final time = next.lastMessageTimeMs;
+        if (time == null || time <= (previous?.lastMessageTimeMs ?? 0)) return;
+        // The list can receive a preview without a MESSAGE push. Give the
+        // normal push time to reach SQLite, then fetch the actual message.
+        _previewCheck?.cancel();
+        _previewCheck = Timer(const Duration(milliseconds: 350), () {
+          if (!mounted ||
+              _wasPaused ||
+              !_canSync(route) ||
+              !ref.read(canRefreshChatsProvider)) {
+            return;
+          }
+          final chat =
+              ref
+                  .read(chatsListProvider)
+                  .valueOrNull
+                  ?.where((c) => c.id == widget.chatId)
+                  .firstOrNull;
+          if (chat == null ||
+              chat.isHidden ||
+              chat.serverChatId != next.serverChatId ||
+              chat.lastMessageTimeMs != time) {
+            return;
+          }
+          final rows = ref.read(chatHistoryProvider(widget.chatId)).valueOrNull;
+          if (rows == null || rows.any((m) => m.timeMs == time)) return;
+          unawaited(ctrl.syncFromServer());
+        });
+      },
+    );
     final dark = ref.watch(darkChatProvider(widget.chatId));
     final sendOnEnter = ref.watch(sendOnEnterProvider);
     final showTyping = ref.watch(showTypingProvider);
@@ -708,7 +805,6 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
           title: widget.title,
           peerUserId: ref.watch(dialogPeerHintProvider(widget.chatId)),
         );
-    final loadingOlder = ctrl.isLoadingOlder;
     final title =
         chat.isSaved
             ? uiText("Избранное")
@@ -936,16 +1032,19 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
                   child: async.when(
                     data: (msgs) {
                       if (msgs.isEmpty) {
+                        if (ctrl.syncing || ctrl.isLoadingOlder) {
+                          return const Center(
+                            child: CircularProgressIndicator(),
+                          );
+                        }
+                        if (ctrl.historyFailed || ctrl.hasEarlier) {
+                          return Center(child: _earlierMessages(ctrl));
+                        }
                         return Center(
                           child: Text(uiText("Сообщений пока нет")),
                         );
                       }
-                      return _buildList(
-                        msgs,
-                        loadingOlder,
-                        dark,
-                        selecting: selecting,
-                      );
+                      return _buildList(msgs, ctrl, dark, selecting: selecting);
                     },
                     loading:
                         () => const Center(child: CircularProgressIndicator()),
@@ -1030,9 +1129,31 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
+  Widget _earlierMessages(ChatHistoryController ctrl) {
+    final failed = ctrl.historyFailed;
+    return SingleChildScrollView(
+      primary: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (failed) Text(uiText("Не удалось загрузить историю")),
+          TextButton.icon(
+            onPressed: () => failed ? ctrl.retryHistory() : ctrl.loadOlder(),
+            icon: Icon(failed ? Icons.refresh : Icons.expand_less),
+            label: Text(
+              failed
+                  ? uiText("Загрузить историю ещё раз")
+                  : uiText("Загрузить предыдущие сообщения"),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildList(
     List<MaxMessage> msgs,
-    bool loadingOlder,
+    ChatHistoryController ctrl,
     DarkChat dark, {
     required bool selecting,
   }) {
@@ -1052,7 +1173,10 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     }
     final items = forward.reversed.toList();
     // Спиннер догрузки старых — вверху (в reverse это наибольший индекс).
-    if (loadingOlder) {
+    if (ctrl.isLoadingOlder ||
+        ctrl.syncing ||
+        ctrl.historyFailed ||
+        ctrl.hasEarlier) {
       items.add(const _ListItem.spinner());
     }
     // Preserve already-decrypted visible rows as new messages arrive.
@@ -1062,9 +1186,6 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
       if (m != null) positions[chatRowKey(m)] = i;
     }
     final selection = _selection;
-    final protectedSelection =
-        selecting &&
-        msgs.any((m) => _marked.contains(chatRowKey(m)) && isDarkMessage(m));
     final target =
         selection != null && dark.current(selection.revision) && !dark.enabled
             ? positions[selection.row]
@@ -1074,6 +1195,9 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
       final it = items[i];
       switch (it.kind) {
         case _ItemKind.spinner:
+          if (!ctrl.isLoadingOlder && !ctrl.syncing) {
+            return _earlierMessages(ctrl);
+          }
           return const Padding(
             padding: EdgeInsets.symmetric(vertical: 8),
             child: Center(
@@ -1089,21 +1213,23 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
         case _ItemKind.message:
           final m = it.message!;
           final revision = dark.revision;
-          final canMark =
-              selecting &&
-              _canSelect(m, dark) &&
-              isDarkMessage(m) == protectedSelection;
+          final canMark = selecting && _canSelect(m, dark);
           final selected = selecting && _marked.contains(chatRowKey(m));
           final message = GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: canMark ? () => _mark(m, dark.revision) : null,
+            onTap:
+                canMark && !_forwardingSelection
+                    ? () => _mark(m, revision)
+                    : null,
             onLongPress: selecting ? null : () => _onMessageLongPress(m),
             onSecondaryTapUp:
-                selecting ||
-                        (DesktopPane.maybeOf(context) == null &&
-                            Theme.of(context).platform !=
-                                TargetPlatform.windows)
+                (DesktopPane.maybeOf(context) == null &&
+                        Theme.of(context).platform != TargetPlatform.windows)
                     ? null
+                    : selecting
+                    ? canMark && !_forwardingSelection
+                        ? (_) => _mark(m, revision)
+                        : null
                     : (details) =>
                         _onMessageLongPress(m, anchor: details.globalPosition),
             child: ColoredBox(
@@ -1117,11 +1243,12 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
                 children: [
                   if (selecting)
                     SizedBox(
-                      width: 34,
+                      width: 40,
                       child:
                           canMark
                               ? Semantics(
                                 checked: selected,
+                                label: uiText("Выбрать"),
                                 child: Icon(
                                   selected
                                       ? Icons.check_circle

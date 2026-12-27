@@ -22,7 +22,6 @@ import 'models/wire_int.dart';
 import 'own_stories.dart';
 import 'privacy_settings.dart';
 import 'qr_auth.dart';
-import 'raw_parsers.dart';
 import 'reconnect_policy.dart';
 
 part 'account_blocklist.dart';
@@ -287,6 +286,7 @@ class MaxClient {
   MaxConnectionState get currentState => _state;
   String? get token => _token;
   bool get isConnected => _socket != null && !_closed;
+  bool get canPrefetchHistory => _canReconnect && callSession != null;
 
   void _emitState(MaxConnectionState s) {
     if (_state == s) return;
@@ -1025,6 +1025,7 @@ class MaxClient {
   /// [syncedChatsStream] (broadcast роняет события без слушателя). Подписчик
   /// дотягивает их через этот геттер в start().
   List<dynamic>? _lastSyncedChats;
+  final _usedLoginAnchors = <int>{};
   List<dynamic>? get lastSyncedChats => _lastSyncedChats;
 
   /// id профиля из ответа LOGIN (op19 profile.contact.id) — это «я». Нужен,
@@ -1152,6 +1153,7 @@ class MaxClient {
             ? withDialogProfiles(rows, dec['contacts'], id)
             : null;
     _lastSyncedChats = chats;
+    _usedLoginAnchors.clear();
     if (chats != null && _syncedChats.hasListener) _syncedChats.add(chats);
     final verifiedContacts =
         f.cmd == 1 &&
@@ -1906,31 +1908,132 @@ class MaxClient {
   }
 
   Future<Map<String, dynamic>> chatInfo(List<int> ids) async {
+    final session = callSession;
     final f = await _request(MaxOp.chatInfo, {'chatIds': ids});
     if (f.cmd != 1) throw MaxError('chatInfo cmd=${f.cmd}');
+    // Explicitly refreshed metadata supersedes the initial LOGIN snapshot.
+    if (session != null && identical(session, callSession)) {
+      _usedLoginAnchors.addAll(ids);
+    }
     return _asMap(f.decoded);
   }
 
+  Future<Map<String, dynamic>> chatPage({
+    required int marker,
+    int count = 40,
+  }) async {
+    final session = callSession;
+    if (session == null) throw const MaxNotConnected('No session');
+    final frame = await _request(MaxOp.chatsList, {
+      'marker': marker,
+      'count': count,
+    }, canSend: () => identical(session, callSession));
+    if (frame.cmd != 1 || !identical(session, callSession)) {
+      throw const MaxError('Chat list unavailable');
+    }
+    final page = _asMap(frame.decoded);
+    if (page['chats'] is! List || page['error'] != null) {
+      throw const MaxError('Invalid chat page');
+    }
+    return page;
+  }
+
+  // The history cursor is a server timestamp in milliseconds. A message ID,
+  // a local outgoing draft and the device clock are not valid anchors.
+  Future<int?> _latestMessageTime(int chatId) async {
+    Map? snapshot;
+    if (sinceLastLogin < const Duration(seconds: 30) &&
+        _usedLoginAnchors.add(chatId)) {
+      final candidates = _lastSyncedChats?.whereType<Map>().where(
+        (row) => row['id'] is int && row['id'] == chatId,
+      );
+      if (candidates != null && candidates.length == 1) {
+        snapshot = candidates.single;
+      }
+    }
+    if (snapshot?['lastMessage'] is! Map) {
+      final info = await chatInfo([chatId]);
+      final rows =
+          info['chats'] ??
+          info['items'] ??
+          info['result'] ??
+          [if (info['chat'] is Map) info['chat']];
+      final matches =
+          rows is List
+              ? rows.whereType<Map>().where(
+                (row) => maxWireInt(row['id']) == chatId,
+              )
+              : const <Map>[];
+      if (matches.length != 1 || info['error'] != null) {
+        throw const MaxError('Missing chat metadata');
+      }
+      snapshot = matches.single;
+    }
+    if (snapshot == null || !_matchesHistoryChat(snapshot, chatId)) {
+      throw const MaxError('Invalid chat metadata');
+    }
+    final last = snapshot['lastMessage'];
+    if (last == null) return null;
+    if (last is! Map ||
+        (last['chatId'] != null && maxWireInt(last['chatId']) != chatId)) {
+      throw const MaxError('Invalid last message');
+    }
+    final time = maxWireInt(last['time']);
+    if (time == null || time <= 0 || time >= 8640000000000000) {
+      throw const MaxError('Invalid history time');
+    }
+    return time;
+  }
+
+  bool _matchesHistoryChat(Object? row, int chatId) =>
+      row is Map &&
+      maxWireInt(row['id']) == chatId &&
+      (chatId != 0 || row['id'] is int) &&
+      row['hidden'] != true &&
+      row['deleted'] != true &&
+      row['removed'] != true &&
+      !const {
+        'HIDDEN',
+        'REMOVED',
+        'DELETED',
+        'LEFT',
+        'KICKED',
+        'CLOSED_BY_USER',
+        'CLOSED',
+      }.contains(row['status']?.toString().toUpperCase());
+
   Future<List<Map<String, dynamic>>> chatHistory(
     int chatId, {
-    int fromId = 0,
+    int? fromTimeMs,
     int count = 50,
   }) async {
+    final session = callSession;
+    if (session == null) throw const MaxNotConnected('No session');
+    final from = fromTimeMs ?? await _latestMessageTime(chatId);
+    bool current() => identical(session, callSession);
+    if (!current()) throw const MaxNotConnected('Session changed');
+    if (from == null) return const [];
+    if (from <= 0 || count <= 0) throw ArgumentError('Invalid history window');
     final f = await _request(MaxOp.chatHistory, {
       'chatId': chatId,
-      'from': fromId,
-      'forward': count,
-    });
-    if (f.cmd != 1) throw MaxError('chatHistory cmd=${f.cmd}');
+      'from': from,
+      'forward': 0,
+      'backward': count,
+      'getMessages': true,
+      'getChat': true,
+    }, canSend: current);
+    if (f.cmd != 1 || !current()) throw const MaxError('History unavailable');
     final m = _asMap(f.decoded);
     final msgs = m['messages'];
-    if (msgs is List) {
-      return msgs
-          .whereType<Map>()
-          .map((e) => e.cast<String, dynamic>())
-          .toList();
+    // The same frame can contain a chat preview and nested forwarded messages.
+    // Only take rows from the structured messages array for this conversation.
+    if (msgs is! List ||
+        m['error'] != null ||
+        (m['chatId'] != null && maxWireInt(m['chatId']) != chatId) ||
+        (m['chat'] != null && !_matchesHistoryChat(m['chat'], chatId))) {
+      throw const MaxError('Invalid chat history');
     }
-    return _parseMessagesRaw(f.body);
+    return msgs.whereType<Map>().map(_asMap).toList(growable: false);
   }
 
   Future<Map<String, dynamic>> currentProfile() async {
@@ -2100,7 +2203,16 @@ class MaxClient {
         }
       } else {
         body = _decompressBody(cof, payloadLen, rawBody);
-        decoded = MaxCodec.tryUnpack(body);
+        decoded = MaxCodec.tryUnpack(
+          body,
+          wrappedIntegers: const {
+            MaxOp.login,
+            MaxOp.chatInfo,
+            MaxOp.chatHistory,
+            MaxOp.chatsList,
+            _messageOp,
+          }.contains(opcode),
+        );
       }
       final frame = MaxFrame(
         cmd: cmd,
@@ -2363,48 +2475,6 @@ class MaxClient {
       'savedInMax': _inAddressBook(mm),
       if (avatar != null || isAvatarRemoved(mm)) 'avatarUrl': avatar,
     };
-  }
-
-  List<Map<String, dynamic>> _parseMessagesRaw(Uint8List raw) {
-    final marker = Uint8List.fromList([0xA8, ...'messages'.codeUnits]);
-    final start = RawParsers.indexOf(raw, marker);
-    if (start == -1) return [];
-    final region = Uint8List.sublistView(raw, start);
-    final positions = <int>[];
-    // Найти повторяющиеся "id" + (D2|D3) внутри блока messages.
-    for (var i = 0; i < region.length - 3; i++) {
-      if (region[i] == 0xA2 &&
-          region[i + 1] == 'i'.codeUnitAt(0) &&
-          region[i + 2] == 'd'.codeUnitAt(0) &&
-          (region[i + 3] == 0xD2 || region[i + 3] == 0xD3)) {
-        positions.add(i);
-      }
-    }
-    final result = <Map<String, dynamic>>[];
-    for (var i = 0; i < positions.length; i++) {
-      final p = positions[i];
-      final end = i + 1 < positions.length ? positions[i + 1] : region.length;
-      final chunk = Uint8List.sublistView(region, p, end);
-      result.add({
-        'id': RawParsers.readIntAfterKey(
-          chunk,
-          Uint8List.fromList([0xA2, ...'id'.codeUnits]),
-        ),
-        'sender': RawParsers.readIntAfterKey(
-          chunk,
-          Uint8List.fromList([0xA6, ...'sender'.codeUnits]),
-        ),
-        'text': RawParsers.readStrAfterKey(
-          chunk,
-          Uint8List.fromList([0xA4, ...'text'.codeUnits]),
-        ),
-        'time': RawParsers.readIntAfterKey(
-          chunk,
-          Uint8List.fromList([0xA4, ...'time'.codeUnits]),
-        ),
-      });
-    }
-    return result;
   }
 
   static int? _toInt(Object? v) {

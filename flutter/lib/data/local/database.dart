@@ -45,6 +45,16 @@ class AppDatabase {
   // A new physical connection cannot have an in-flight HTTP transfer.
   // A legacy partial database may lack the attachment table altogether.
   static Future<void> _recoverDownloads(Database db) async {
+    // Auxiliary, per-account cache. Older clients can still use the same DB.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS history_ranges (
+        chat_id INTEGER PRIMARY KEY,
+        server_id INTEGER NOT NULL,
+        oldest INTEGER NOT NULL,
+        newest INTEGER NOT NULL,
+        more INTEGER NOT NULL
+      )
+    ''');
     final columns = await db.rawQuery('PRAGMA table_info(attachments)');
     if (!columns.any((row) => row['name'] == 'status')) return;
     await db.update(
@@ -160,7 +170,9 @@ class AppDatabase {
     }
     if (oldVersion < 14 &&
         (await db.rawQuery('PRAGMA table_info(chats)')).isNotEmpty) {
-      await db.execute('ALTER TABLE chats ADD COLUMN local_unread_from INTEGER');
+      await db.execute(
+        'ALTER TABLE chats ADD COLUMN local_unread_from INTEGER',
+      );
     }
   }
 
@@ -736,21 +748,6 @@ class AppDatabase {
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
-  /// id самого старого сообщения в чате с серверным id (для пагинации).
-  /// Возвращает null если в чате нет сообщений с проставленным id.
-  Future<int?> oldestServerMessageId(int chatId) async {
-    final rows = await _db.query(
-      'messages',
-      columns: ['id'],
-      where: 'chat_id = ? AND id IS NOT NULL',
-      whereArgs: [chatId],
-      orderBy: 'time_ms ASC',
-      limit: 1,
-    );
-    if (rows.isEmpty) return null;
-    return rows.first['id'] as int?;
-  }
-
   /// Сообщение по серверному id (для построения reply-превью).
   Future<MaxMessage?> messageById(int id) async {
     final rows = await _db.query(
@@ -1224,6 +1221,7 @@ class AppDatabase {
   Future<void> wipe() async {
     await _db.delete('outgoing_calls');
     await _db.delete('messages');
+    await _db.delete('history_ranges');
     await _db.delete('chats');
     await _db.delete('contacts');
     await _db.delete('processed_message_ids');

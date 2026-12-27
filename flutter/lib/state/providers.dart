@@ -149,7 +149,15 @@ final messagesRepositoryProvider = FutureProvider<MessagesRepository>((
     logger: ref.watch(loggerProvider),
   );
   ref.onDispose(repo.stop);
-  await repo.start();
+  final lifecycle = AppLifecycleListener(onResume: repo.resumeLoginHistory);
+  ref.onDispose(lifecycle.dispose);
+  ref.listen(mobileLinkProvider, (_, next) {
+    final link = next.valueOrNull;
+    if (link == MobileLink.available || link == MobileLink.unknown) {
+      repo.resumeLoginHistory();
+    }
+  });
+  await repo.start(restoreHistory: true, syncArchive: true);
   return repo;
 });
 

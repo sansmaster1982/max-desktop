@@ -307,18 +307,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           ),
     );
     if (ok != true || !context.mounted) return;
-    final db = await ref.read(appDatabaseProvider.future);
-    await db.raw.delete('messages', where: 'chat_id = ?', whereArgs: [chatId]);
-    await db.raw.delete(
-      'attachments',
-      where: 'chat_id = ?',
-      whereArgs: [chatId],
-    );
-    if (context.mounted) {
-      await ref
-          .read(chatHistoryProvider(chatId).notifier)
-          .showCachedHistory(limit: 0);
-    }
+    await ref.read(chatHistoryProvider(chatId).notifier).clearLocalHistory();
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(uiText("История очищена локально"))),

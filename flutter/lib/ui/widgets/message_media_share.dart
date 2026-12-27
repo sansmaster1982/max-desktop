@@ -165,8 +165,6 @@ Future<bool> sendAttachmentCopies(
   if (count > 10) {
     return fail(uiText("Выберите не больше {0} файлов.", [10]));
   }
-  final copies = <ResentFileInput>[];
-  Directory? cache;
   try {
     if (items.any(isEncryptedMedia)) {
       if (!items.every(
@@ -254,6 +252,63 @@ Future<bool> sendAttachmentCopies(
           ),
     );
     if (confirmed != true) return false;
+    await _withForwardBatch(
+      ref,
+      messages,
+      current,
+      (inputs) => ref
+          .read(chatHistoryProvider(targetId).notifier)
+          .sendMedia(inputs, revision: revision),
+      protected: protected,
+    );
+    return true;
+  } on DarkChatError catch (e) {
+    return fail(e.message);
+  } catch (_) {
+    return fail(uiText("Не удалось отправить сообщение."));
+  }
+}
+
+/// Keep upload snapshots alive until the caller finishes dispatch. The
+/// destination still applies its own encryption and payload limits.
+Future<void> withForwardInputs(
+  WidgetRef ref,
+  MessageMedia message,
+  bool Function() current,
+  Future<void> Function(List<UploadInput>) deliver, {
+  bool protected = false,
+}) => _withForwardBatch(ref, [message], current, deliver, protected: protected);
+
+Future<void> _withForwardBatch(
+  WidgetRef ref,
+  List<MessageMedia> messages,
+  bool Function() active,
+  Future<void> Function(List<UploadInput>) deliver, {
+  required bool protected,
+}) async {
+  if (!active()) {
+    throw DarkChatError(
+      uiText("Настройки чата изменились. Пересылка отменена."),
+    );
+  }
+  final client = ref.read(maxClientProvider);
+  final owner = client.myProfileId;
+  bool current() =>
+      active() &&
+      owner != null &&
+      owner > 0 &&
+      client.myProfileId == owner &&
+      identical(ref.read(maxClientProvider), client);
+  final count = messages.fold<int>(0, (n, m) => n + m.items.length);
+  if (count == 0 || messages.any((m) => m.items.isEmpty)) {
+    throw const FormatException();
+  }
+  if (count > 10) {
+    throw DarkChatError(uiText("Выберите не больше {0} файлов.", [10]));
+  }
+  final inputs = <UploadInput>[];
+  Directory? cache;
+  try {
     void check() {
       if (!current()) {
         throw DarkChatError(
@@ -263,7 +318,6 @@ Future<bool> sendAttachmentCopies(
     }
 
     check();
-    final root = cache = await getTemporaryDirectory();
     var remaining = 1024 * 1024 * 1024;
     for (final message in messages) {
       for (final item in message.items) {
@@ -277,8 +331,10 @@ Future<bool> sendAttachmentCopies(
             // _withSource removes its own temporary A/V downloads on return.
             // Use a separate snapshot for the upload and any outbox retry.
             final path = await file.resolveSymbolicLinks();
-            if (_darkName(name) ||
-                _darkName(path) ||
+            final encrypted = isEncryptedMedia(item);
+            if (_darkName(name) != encrypted ||
+                _darkName(file.path) != encrypted ||
+                _darkName(path) != encrypted ||
                 p.split(path).any((v) => v.startsWith('maxim-private-')) ||
                 await FileSystemEntity.isLink(file.path)) {
               throw const FormatException();
@@ -289,10 +345,28 @@ Future<bool> sendAttachmentCopies(
               throw const FileSystemException();
             }
             if (stat.size > remaining ||
-                protected && stat.size > DarkMessage.maxFileBytes ||
+                encrypted && stat.size > DarkMessage.maxPayloadBytes ||
+                !encrypted &&
+                    protected &&
+                    stat.size > DarkMessage.maxFileBytes ||
                 utf8.encode(name).length > 240) {
               throw DarkChatError(uiText("Слишком большой файл."));
             }
+            check();
+            if (encrypted) {
+              // Keep the original envelope. Never forward the player's plaintext.
+              inputs.add(
+                UploadInput(
+                  path: file.path,
+                  fileName: name,
+                  type: MaxAttachType.file,
+                  mimeType: 'application/octet-stream',
+                ),
+              );
+              remaining -= stat.size;
+              return true;
+            }
+            final root = cache ??= await getTemporaryDirectory();
             check();
             final folder = Directory(
               p.join(root.path, 'maxim-resend-${const Uuid().v4()}'),
@@ -305,7 +379,7 @@ Future<bool> sendAttachmentCopies(
               await folder.delete();
               rethrow;
             }
-            copies.add(
+            inputs.add(
               ResentFileInput(
                 path: copy.path,
                 type: item.type,
@@ -345,20 +419,16 @@ Future<bool> sendAttachmentCopies(
       }
     }
     check();
-    if (copies.length != count) throw const FileSystemException();
-    await ref
-        .read(chatHistoryProvider(targetId).notifier)
-        .sendMedia(copies, revision: revision);
-    return true;
-  } on DarkChatError catch (e) {
-    return fail(e.message);
-  } catch (_) {
-    return fail(uiText("Не удалось отправить сообщение."));
+    if (inputs.length != count) throw const FileSystemException();
+    await deliver(List.unmodifiable(inputs));
   } finally {
-    if (cache != null) {
-      for (final copy in copies.where((c) => !c.retained)) {
+    final root = cache;
+    if (root != null) {
+      for (final copy in inputs.whereType<ResentFileInput>().where(
+        (c) => !c.retained,
+      )) {
         try {
-          await ResentFileInput.remove(File(copy.path), cache);
+          await ResentFileInput.remove(File(copy.path), root);
         } on FileSystemException {
           // Eviction can race cleanup. Never delete a replaced directory.
         }
@@ -433,45 +503,21 @@ Future<bool> forwardEncryptedFiles(
         ),
   );
   if (confirmed != true || !current()) return false;
-  final originals = <UploadInput>[];
-  for (final message in messages) {
-    for (final item in message.items) {
-      if (item.type != MaxAttachType.file ||
-          !_darkName(item.fileName) ||
-          !current()) {
-        return false;
-      }
-      final ready = await message._withSource(
-        ref,
-        item,
-        valid: current,
-        forShare: true,
-        consume: (file, name, _) async {
-          if (!_darkName(file.path) ||
-              !_darkName(name) ||
-              await FileSystemEntity.isLink(file.path) ||
-              p
-                  .split(await file.resolveSymbolicLinks())
-                  .any((v) => v.startsWith('maxim-private-'))) {
-            throw const FormatException();
-          }
-          originals.add(
-            UploadInput(
-              path: file.path,
-              fileName: name,
-              type: MaxAttachType.file,
-              mimeType: 'application/octet-stream',
-            ),
-          );
-          return true;
-        },
-      );
-      if (!ready) return false;
-    }
+  if (messages
+      .expand((m) => m.items)
+      .any(
+        (item) => item.type != MaxAttachType.file || !_darkName(item.fileName),
+      )) {
+    throw const FormatException();
   }
-  if (!current() || originals.length != count) return false;
-  await ref
-      .read(chatHistoryProvider(targetId).notifier)
-      .sendMedia(originals, revision: revision);
+  await _withForwardBatch(
+    ref,
+    messages,
+    current,
+    (inputs) => ref
+        .read(chatHistoryProvider(targetId).notifier)
+        .sendMedia(inputs, revision: revision),
+    protected: target.enabled,
+  );
   return true;
 }

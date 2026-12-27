@@ -63,12 +63,15 @@ class MaxCodec {
 
   /// Распаковка может потребовать снять до 4 байт padding'а - копия
   /// эвристики из Python-клиента.
-  static Object? tryUnpack(Uint8List data) {
+  static Object? tryUnpack(Uint8List data, {bool wrappedIntegers = false}) {
     if (data.isEmpty) return null;
     for (final offset in const [0, 1, 2, 3, 4]) {
       if (offset >= data.length) break;
       try {
-        return mp.deserialize(data.sublist(offset));
+        return mp.deserialize(
+          Uint8List.sublistView(data, offset),
+          extDecoder: wrappedIntegers ? const _MaxInteger() : null,
+        );
       } catch (_) {
         // следующая попытка
       }

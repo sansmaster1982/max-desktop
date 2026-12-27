@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:maxim_messenger/data/max/max_client.dart';
 import 'package:maxim_messenger/data/max/models/attach.dart';
 import 'package:maxim_messenger/data/max/models/chat.dart';
+import 'package:maxim_messenger/data/max/models/forward_message.dart'
+    show protectedForwardLabel;
 import 'package:maxim_messenger/data/max/models/message.dart';
 import 'package:maxim_messenger/data/max/models/upload_input.dart';
 import 'package:maxim_messenger/data/repositories/messages_repository.dart';
@@ -17,6 +19,8 @@ import 'package:maxim_messenger/state/chats_controller.dart';
 import 'package:maxim_messenger/state/dark_chat.dart';
 import 'package:maxim_messenger/state/providers.dart';
 import 'package:maxim_messenger/ui/screens/chat_screen.dart';
+import 'package:maxim_messenger/ui/screens/chat_search_screen.dart'
+    show chatRowKey;
 import 'package:maxim_messenger/ui/screens/forward_picker_screen.dart';
 import 'package:maxim_messenger/ui/widgets/chat_input.dart';
 import 'package:path/path.dart' as p;
@@ -55,6 +59,35 @@ class _ForwardLog extends Fake implements MessagesRepository {
   }) async {
     expect(current(), isTrue);
     sent.add((sourceChatId, messageId, targetChatId));
+  }
+}
+
+class _MixedLog extends _ForwardLog {
+  final copies = <(int, String, List<String>)>[];
+
+  @override
+  Future<MaxMessage> sendText(
+    int chatId,
+    String text, {
+    String? darkBinding,
+    int? replyToId,
+    String? replyToPreview,
+  }) async {
+    copies.add((chatId, text, const <String>[]));
+    return _mixed.first.copyWith(id: 601);
+  }
+
+  @override
+  Future<MaxMessage> sendMedia(
+    int chatId,
+    List<UploadInput> inputs, {
+    String? darkBinding,
+    String text = '',
+    int? replyToId,
+    void Function(int, double)? onProgress,
+  }) async {
+    copies.add((chatId, text, [for (final f in inputs) f.fileName!]));
+    return _mixed.first.copyWith(id: 602);
   }
 }
 
@@ -251,6 +284,65 @@ void main() {
   final desktop = TargetPlatformVariant.only(TargetPlatform.windows);
 
   testWidgets(
+    'Mixed desktop relay keeps locked text and original document together without revealing them',
+    (t) async {
+      final dir =
+          (await t.runAsync(
+            () => Directory.systemTemp.createTemp('maxim-locked-batch-'),
+          ))!;
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File(p.join(dir.path, 'locked.darkm'));
+      await t.runAsync(() => file.writeAsBytes([1, 3, ...List.filled(72, 45)]));
+      final packet = _mixed.first.copyWith(id: 42, text: 'AQE${'A' * 80}');
+      final log = _MixedLog();
+      await _open(
+        t,
+        forward: log,
+        rows: [
+          _mixed.first,
+          packet,
+          _mixed[2].copyWith(
+            attaches: [
+              MaxAttach(
+                type: MaxAttachType.file,
+                fileName: 'locked.darkm',
+                localPath: file.path,
+              ),
+            ],
+          ),
+        ],
+      );
+      await _right(t, 'Открыть .darkm');
+      await _tap(t, 'Выбрать');
+      await t.tapAt(t.getCenter(find.byKey(chatRowKey(packet))));
+      await t.pumpAndSettle();
+      await _toggle(t, 'Начало');
+      expect(find.text('Выбрано 3'), findsOneWidget);
+      await _tap(t, 'Переслать');
+      await _tap(t, 'Встречи');
+      expect(find.textContaining('исходный пароль'), findsOneWidget);
+      expect(log.sent, isEmpty);
+      expect(log.copies, isEmpty);
+      await t.tap(find.widgetWithText(FilledButton, 'Переслать'));
+      for (var i = 0; i < 120 && log.copies.length < 2; i++) {
+        await t.pump(const Duration(milliseconds: 25));
+        await t.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      await t.pumpAndSettle();
+      expect(log.sent, [(42, 95, 22)]);
+      expect(log.copies, hasLength(2));
+      expect(log.copies.first.$2, packet.text);
+      expect(log.copies.last.$3, ['locked.darkm']);
+      expect(log.copies.last.$1, 22);
+      expect(find.byType(ForwardPickerScreen), findsNothing);
+      expect(t.takeException(), isNull);
+    },
+    variant: desktop,
+  );
+
+  testWidgets(
     'Long press text, toggle rows and left circles, copy in chat order',
     (t) async {
       final copies = <String>[];
@@ -377,16 +469,18 @@ void main() {
   );
 
   testWidgets(
-    'Pending, protected and encrypted rows cannot join a normal selection',
+    'Mixed selection includes protected originals but skips placeholders and pending rows',
     (t) async {
       final first = _mixed.first;
+      final encrypted = first.copyWith(id: 3, text: 'AQE${'A' * 80}');
+      final placeholder = first.copyWith(id: 4, text: protectedForwardLabel);
       await _open(
         t,
         rows: [
           first,
           first.copyWith(id: 2, text: 'Ждём', status: MessageStatus.pending),
-          first.copyWith(id: 3, text: 'AQE${'A' * 80}'),
-          first.copyWith(id: 4, text: '🔒 Dark Message'),
+          encrypted,
+          placeholder,
           first.copyWith(
             id: 5,
             text: '',
@@ -398,10 +492,23 @@ void main() {
       );
       await t.longPress(find.text('Начало'));
       await t.pumpAndSettle();
-      expect(find.byIcon(Icons.radio_button_unchecked), findsNothing);
+      expect(find.byIcon(Icons.radio_button_unchecked), findsNWidgets(2));
       await _toggle(t, 'Ждём');
-      await _toggle(t, 'Открыть .darkm');
+      // A placeholder and a real locked message have the same visible label.
+      await t.tapAt(t.getCenter(find.byKey(chatRowKey(placeholder))));
+      await t.pumpAndSettle();
       expect(find.byIcon(Icons.check_circle), findsOneWidget);
+      await t.tapAt(t.getCenter(find.byKey(chatRowKey(encrypted))));
+      await t.pumpAndSettle();
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+      expect(find.byTooltip('Копировать'), findsNothing);
+      await _toggle(t, 'Открыть .darkm');
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(3));
+      expect(find.byTooltip('Копировать'), findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
+      await _toggle(t, 'Открыть .darkm');
+      await t.tapAt(t.getCenter(find.byKey(chatRowKey(encrypted))));
+      await t.pumpAndSettle();
       await _toggle(t, 'Начало');
       expect(find.byType(ChatInput), findsOneWidget);
       expect(t.takeException(), isNull);
@@ -420,6 +527,87 @@ void main() {
     expect(find.byIcon(Icons.check_circle), findsOneWidget);
     expect(t.takeException(), isNull);
   }, variant: desktop);
+
+  testWidgets(
+    'Windows with Dark enabled selects plain text, a document and a darkm together',
+    (t) async {
+      await _open(
+        t,
+        rows: [
+          _mixed.first,
+          _mixed[2],
+          _mixed[2].copyWith(
+            id: 85,
+            timeMs: 4000,
+            attaches: const [
+              MaxAttach(type: MaxAttachType.file, fileName: 'locked.darkm'),
+            ],
+          ),
+        ],
+      );
+      final scope = ProviderScope.containerOf(
+        t.element(find.byType(ChatScreen)),
+      );
+      final dark = scope.read(darkChatProvider(42));
+      await t.runAsync(
+        () => dark.configure(dark.revision, 'local test phrase'),
+      );
+      await t.pumpAndSettle();
+      expect(dark.unlocked, isTrue);
+      await _right(t, 'paper.txt');
+      await _tap(t, 'Выбрать');
+      expect(find.byIcon(Icons.check_circle), findsOneWidget);
+      expect(find.byIcon(Icons.radio_button_unchecked), findsNWidgets(2));
+      await t.tapAt(Offset(17, t.getCenter(find.text('Начало')).dy));
+      await t.pumpAndSettle();
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+      await _toggle(t, 'Открыть .darkm');
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Выбрано 3'), findsOneWidget);
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(3));
+      expect(find.text('В этот чат'), findsOneWidget);
+      expect(find.text('Переслать'), findsOneWidget);
+      expect(find.byTooltip('Копировать'), findsNothing);
+      await _toggle(t, 'paper.txt');
+      expect(find.text('Выбрано 2'), findsOneWidget);
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+      expect(find.byIcon(Icons.radio_button_unchecked), findsOneWidget);
+      await t.tap(find.byTooltip('Отмена'));
+      await t.pumpAndSettle();
+      expect(find.byIcon(Icons.check_circle), findsNothing);
+      expect(find.byIcon(Icons.radio_button_unchecked), findsNothing);
+      expect(find.byType(ChatInput), findsOneWidget);
+      expect(dark.unlocked, isTrue);
+      expect(t.takeException(), isNull);
+    },
+    variant: desktop,
+  );
+
+  testWidgets(
+    'Windows forwards selected rows back to this chat in history order',
+    (t) async {
+      final log = _ForwardLog();
+      await _open(t, rows: _mixed, forward: log);
+      await _right(t, 'demo.pdf');
+      await _tap(t, 'Выбрать');
+      await _toggle(t, 'Начало');
+      expect(find.text('Выбрано 2'), findsOneWidget);
+      await _tap(t, 'В этот чат');
+      expect(find.byType(ForwardPickerScreen), findsNothing);
+      expect(log.sent, isEmpty);
+      final confirm = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Переслать'),
+      );
+      await t.tap(confirm);
+      await t.pumpAndSettle();
+      expect(log.sent, [(42, 95, 42), (42, 12, 42)]);
+      expect(find.byIcon(Icons.check_circle), findsNothing);
+      expect(find.byType(ChatInput), findsOneWidget);
+      expect(t.takeException(), isNull);
+    },
+    variant: desktop,
+  );
 
   testWidgets(
     'Long press offers a quote, multi-forward and share without destroying draft',

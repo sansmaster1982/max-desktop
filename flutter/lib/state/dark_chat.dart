@@ -773,6 +773,7 @@ class DarkChat extends ChangeNotifier {
     required Object revision,
     required String text,
     List<UploadInput> inputs = const [],
+    ({DarkChat chat, Object revision})? relaySource,
     bool ordinaryOnly = false,
     required Future<void> Function(String, List<UploadInput>) deliver,
   }) async {
@@ -834,7 +835,7 @@ class DarkChat extends ChangeNotifier {
           files = [];
           for (final input in inputs) {
             if (!current(revision)) throw _changed;
-            files.add(await _protectFile(input, phrase));
+            files.add(await _protectFile(input, phrase, relaySource));
           }
         } on DarkChatError {
           rethrow;
@@ -868,6 +869,10 @@ class DarkChat extends ChangeNotifier {
         files = [prepared];
       }
       await _check(revision);
+      if (relaySource != null &&
+          !relaySource.chat.current(relaySource.revision)) {
+        throw _changed;
+      }
       // The local echo can be rendered as soon as delivery starts. Only
       // reuse the exact packet we sealed in this unlocked session.
       if (unlocked && text.isNotEmpty && body != text) _keepText(body, text);
@@ -883,24 +888,43 @@ class DarkChat extends ChangeNotifier {
     }
   }
 
-  Future<UploadInput> _protectFile(UploadInput input, String phrase) async {
+  Future<UploadInput> _protectFile(
+    UploadInput input,
+    String phrase,
+    ({DarkChat chat, Object revision})? source,
+  ) async {
     final original = p.basename(input.path);
     final relay = original.toLowerCase().endsWith('.darkm');
-    final data =
-        input is VoiceInput
-            ? input.bytes
-            : input is ClipboardImageInput
-            ? input.bytes
-            : await _readBounded(
-              input.path,
-              relay ? DarkMessage.maxPayloadBytes : DarkMessage.maxFileBytes,
-            );
     final Uint8List encrypted;
-    if (relay) {
-      await DarkMessage.validateEnvelope(data, phrase);
-      encrypted = data;
+    if (relay && source != null && !identical(source.chat, this)) {
+      // Only between two unlocked chats. Never stage the opened file on disk.
+      final opened = await source.chat.openFile(input.path, source.revision);
+      try {
+        encrypted = await DarkMessage.encryptDocument(
+          opened.name,
+          opened.data,
+          phrase,
+        );
+        if (!source.chat.current(source.revision)) throw _changed;
+      } finally {
+        opened.data.fillRange(0, opened.data.length, 0);
+      }
     } else {
-      encrypted = await DarkMessage.encryptDocument(original, data, phrase);
+      final data =
+          input is VoiceInput
+              ? input.bytes
+              : input is ClipboardImageInput
+              ? input.bytes
+              : await _readBounded(
+                input.path,
+                relay ? DarkMessage.maxPayloadBytes : DarkMessage.maxFileBytes,
+              );
+      if (relay) {
+        await DarkMessage.validateEnvelope(data, phrase);
+        encrypted = data;
+      } else {
+        encrypted = await DarkMessage.encryptDocument(original, data, phrase);
+      }
     }
     // The uploader persists this path for local playback and retries.
     final name = 'DM-${const Uuid().v4()}.darkm';

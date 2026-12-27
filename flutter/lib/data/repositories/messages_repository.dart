@@ -27,6 +27,8 @@ import '../max/models/wire_int.dart';
 import 'retry_file.dart';
 import 'upload_repository.dart';
 
+part 'chat_pages.dart';
+
 /// Старые версии удаляли временную запись даже при неудачной загрузке.
 class VoiceRecordingMissing implements Exception {
   const VoiceRecordingMissing();
@@ -71,11 +73,19 @@ class MessagesRepository {
   bool _drainAgain = false;
   int _connectionGeneration = 0;
   final _onChat = StreamController<int>.broadcast();
+  final _chatPages = _ChatPages();
+  bool _syncArchive = false;
 
   /// Поток id чатов, в которых что-то изменилось.
   Stream<int> get changedChats => _onChat.stream;
 
-  Future<void> start() async {
+  /// The interactive app restores old conversations. A transport-only
+  /// consumer (e.g. outbox processing) need not issue history requests.
+  Future<void> start({
+    bool restoreHistory = false,
+    bool syncArchive = false,
+  }) async {
+    _syncArchive = restoreHistory && syncArchive;
     _pushSub ??= client.incomingStream.listen(
       (message) {
         // Capture eligibility before queuing. A protection change can finish
@@ -98,6 +108,7 @@ class MessagesRepository {
       if (s == MaxConnectionState.connected) {
         _connectionGeneration++;
         _requestDrain();
+        if (restoreHistory) unawaited(restoreLoginHistory());
       }
     });
     // Восстановление входящих медиа из синка чатов (op 19): если живой push
@@ -115,6 +126,7 @@ class MessagesRepository {
     // Если на момент start транспорт уже connected — дренаж тоже отложенный.
     if (client.currentState == MaxConnectionState.connected) {
       _requestDrain();
+      if (restoreHistory) unawaited(restoreLoginHistory());
     }
   }
 
@@ -133,88 +145,151 @@ class MessagesRepository {
   Future<List<MaxMessage>> localHistory(int chatId, {int limit = 200}) =>
       db.messages(chatId, limit: limit);
 
-  /// Подтянуть N последних сообщений с сервера и сохранить локально.
-  /// Вызывается часто как unawaited — поэтому НЕ бросаем при отсутствии сети,
-  /// иначе ловим Unhandled Exception. На offline отдаём локальную историю.
-  Future<List<MaxMessage>> syncHistory(int chatId, {int count = 50}) async {
+  // SQLite may contain isolated old pushes/attachments. Stepping back from
+  // MIN(time_ms) would permanently skip the gap before the newest page.
+  final _history = <int, ({int serverId, int oldest, int newest, bool more})>{};
+  final _historyFailures = <int>{};
+  final _partialLookups = <int>{};
+  final _inFlightHistory = <int, Future<List<MaxMessage>>>{};
+  final _readingOlder = <int>{};
+  final _historyRevision = <int, Object>{};
+
+  /// Clearing SQLite also invalidates the page boundary and any pending reply.
+  Future<void> clearLocalHistory(int chatId) async {
+    _historyRevision[chatId] = Object();
+    _inFlightHistory.remove(chatId);
+    _readingOlder.remove(chatId);
+    _history.remove(chatId);
+    _historyFailures.remove(chatId);
+    _partialLookups.remove(chatId);
+    await db.raw.transaction((txn) async {
+      for (final table in ['messages', 'attachments', 'history_ranges']) {
+        await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
+      }
+    });
+  }
+
+  bool historyFailed(int chatId) => _historyFailures.contains(chatId);
+  bool hasEarlier(int chatId) =>
+      _partialLookups.contains(chatId) || _history[chatId]?.more == true;
+
+  Future<List<MaxMessage>> syncHistory(int chatId, {int count = 50}) =>
+      _requestHistory(chatId, count, older: false);
+
+  Future<List<MaxMessage>> loadOlder(int chatId, {int count = 50}) =>
+      _requestHistory(chatId, count, older: true);
+
+  Future<List<MaxMessage>> _requestHistory(
+    int chatId,
+    int count, {
+    required bool older,
+  }) async {
+    if (_stopped) return const [];
+    final active = _inFlightHistory[chatId];
+    if (active != null) {
+      if (older == _readingOlder.contains(chatId)) return active;
+      // An automatic backfill cannot satisfy a request for new messages.
+      final revision = _historyRevision[chatId];
+      final generation = _connectionGeneration;
+      await active;
+      if (_stopped ||
+          revision != _historyRevision[chatId] ||
+          generation != _connectionGeneration) {
+        return const [];
+      }
+      return _requestHistory(chatId, count, older: older);
+    }
+    if (older) _readingOlder.add(chatId);
+    final task = _readHistory(chatId, count, older: older);
+    _inFlightHistory[chatId] = task;
     try {
-      return await _fetchAndStore(
-        chatId,
-        fromId: 0,
-        count: count,
-        updatePreview: true,
-      );
-    } on MaxNotConnected catch (e) {
-      _log.i('syncHistory skipped (offline): $e');
-      return localHistory(chatId);
-    } catch (e) {
-      if (_stopped) return const [];
-      _log.i('syncHistory skipped: ${e.runtimeType}');
-      return localHistory(chatId);
+      return await task;
+    } finally {
+      if (identical(_inFlightHistory[chatId], task)) {
+        _inFlightHistory.remove(chatId);
+        _readingOlder.remove(chatId);
+      }
     }
   }
 
-  /// Догрузить более старые сообщения от самого раннего локально известного id.
-  /// Возвращает то, что удалось вытащить (может быть пусто, если на сервере
-  /// больше ничего нет или соединение мертвое).
-  Future<List<MaxMessage>> loadOlder(int chatId, {int count = 50}) async {
+  Future<List<MaxMessage>> _readHistory(
+    int chatId,
+    int count, {
+    required bool older,
+  }) async {
+    final revision = _historyRevision[chatId];
     try {
-      final oldest = await db.oldestServerMessageId(chatId);
-      if (oldest == null) {
-        // локально пусто — нечего пагинировать, имеет смысл только обычный sync
-        return await _fetchAndStore(
-          chatId,
-          fromId: 0,
-          count: count,
-          updatePreview: true,
-        );
-      }
-      return await _fetchAndStore(
-        chatId,
-        fromId: oldest,
-        count: count,
-        updatePreview: false,
-      );
-    } on MaxNotConnected catch (e) {
-      _log.i('loadOlder skipped (offline): $e');
-      return localHistory(chatId);
-    } catch (e) {
-      if (_stopped) return const [];
-      _log.i('loadOlder skipped: ${e.runtimeType}');
+      final result = await _fetchAndStore(chatId, count: count, older: older);
+      if (revision != _historyRevision[chatId]) return const [];
+      _historyFailures.remove(chatId);
+      return result;
+    } catch (error) {
+      if (_stopped || revision != _historyRevision[chatId]) return const [];
+      _historyFailures.add(chatId);
+      _log.i('History unavailable: ${error.runtimeType}');
       return localHistory(chatId);
     }
   }
 
   Future<List<MaxMessage>> _fetchAndStore(
     int chatId, {
-    required int fromId,
     required int count,
-    required bool updatePreview,
+    required bool older,
   }) async {
+    final revision = _historyRevision[chatId];
     final myId = await storage.readMyUserId();
-    // op 49 требует СЕРВЕРНЫЙ chatId. Локальная строка диалога имеет id =
-    // userId собеседника (создан из контакта), и сервер по нему отдаёт пусто —
-    // история и входящие медиа не подгружались. Резолвим в serverChatId.
-    final route = await _resolveRoute(chatId);
-    if (route.chatId == null) return const [];
-    final reqChatId = route.chatId!;
-    final raw = await client.chatHistory(
-      reqChatId,
-      fromId: fromId,
-      count: count,
-    );
-    if (reqChatId == 0 &&
-        (_stopped ||
-            myId == null ||
-            myId != await storage.readMyUserId() ||
-            myId != _savedOwner ||
-            myId != client.myProfileId)) {
+    if (_stopped || myId == null || myId <= 0 || myId != client.myProfileId) {
       return const [];
     }
+    final generation = _connectionGeneration;
+    bool current() =>
+        !_stopped &&
+        revision == _historyRevision[chatId] &&
+        generation == _connectionGeneration &&
+        myId == client.myProfileId;
+
+    var route = await _resolveRoute(chatId);
+    if (!current()) return const [];
+    final peer = route.peerUserId;
+    _partialLookups.remove(chatId);
+    if (route.chatId == null && peer != null && current()) {
+      final more = await findEarlierDialog(chatId, peer);
+      route = await _resolveRoute(chatId);
+      if (route.chatId == null && more && current()) {
+        _partialLookups.add(chatId);
+      }
+    }
+    final reqChatId = route.chatId;
+    if (reqChatId == null || !current()) return const [];
+    final previous = _history[chatId];
+    final sameRoute = previous != null && previous.serverId == reqChatId;
+    if (older && sameRoute && !previous.more) return const [];
+    final cursor = older && sameRoute ? previous.oldest : null;
+    final updatePreview = cursor == null;
+    final raw = await client.chatHistory(
+      reqChatId,
+      fromTimeMs: cursor,
+      count: count,
+    );
+    if (!current() || myId != await storage.readMyUserId()) return const [];
+    final chat = await db.chat(chatId);
+    if (!current() ||
+        chat == null ||
+        chat.isHidden ||
+        chat.serverChatId != reqChatId ||
+        (reqChatId == 0 &&
+            (_savedOwner != myId ||
+                !chat.isSaved ||
+                chat.peerUserId != myId))) {
+      return const [];
+    }
+    int? oldest;
+    int? newest;
     final out = <MaxMessage>[];
     int? latestTime;
     String latestPreview = '';
     for (final m in raw) {
+      if (!current()) return const [];
       if (reqChatId == 0 &&
           (m['sender'] is! int ||
               m['sender'] != myId ||
@@ -224,27 +299,63 @@ class MessagesRepository {
                   (m['chatId'] is! int || m['chatId'] != 0))) {
         continue;
       }
-      if (m['chatId'] != null && maxWireInt(m['chatId']) != reqChatId) {
+      if (m.containsKey('chatId') && maxWireInt(m['chatId']) != reqChatId) {
         continue;
       }
       final id = maxWireInt(m['id']);
-      if (m['id'] != null && (id == null || id == 0)) continue;
       final sender = maxWireInt(m['sender']);
+      if (id == 0 || (id == null && m.containsKey('id'))) continue;
+      if (m.containsKey('sender') &&
+          (sender == null ||
+              sender <= 0 ||
+              (chat.isDialog && sender != myId && sender != chat.peerUserId))) {
+        continue;
+      }
+      // A tombstone or service event may omit its ID or sender. Only an
+      // explicit match to this chat can anchor such a partial row. The
+      // stricter Saved Messages checks above must still pass in full.
+      final missingPeer = sender == null && chat.isDialog;
+      final attachments = m['attaches'] ?? m['attachments'];
+      if ((id == null || missingPeer) &&
+          (!m.containsKey('chatId') ||
+              !(m['deleted'] == true ||
+                  m['removed'] == true ||
+                  m['status'] == 'REMOVED' ||
+                  m['status'] == 'DELETED' ||
+                  isServiceOnly(m['text'], attachments)))) {
+        continue;
+      }
+      final stamp = maxWireInt(m['time']);
+      if (stamp != null) {
+        if (stamp <= 0 ||
+            stamp >= 8640000000000000 ||
+            (cursor != null && stamp > cursor)) {
+          continue;
+        }
+        // A page may consist entirely of service/deleted rows. Its boundary
+        // still lets us reach earlier history without displaying those rows.
+        if (oldest == null || stamp < oldest) oldest = stamp;
+        if (newest == null || stamp > newest) newest = stamp;
+      }
+      if (id == null || missingPeer || _hidden(m)) continue;
       final body = m['text'] is String ? m['text'] as String : '';
       final text = body.isEmpty ? forwardCaption(m) ?? '' : body;
-      final time =
-          maxWireInt(m['time']) ?? DateTime.now().millisecondsSinceEpoch;
-      final attachments = m['attaches'] ?? m['attachments'];
       final attRaw = attachments is List ? attachments : const [];
       if (text.isEmpty && attRaw.isEmpty) continue;
       final preview = chatPreview(text, attRaw);
       final hasMedia = attRaw.any(isDisplayMedia);
-      if (updatePreview && (latestTime == null || time >= latestTime)) {
+      // Older audio echoes sometimes contain only attachment references.
+      // Their display fallback must never advance the preview or cursor.
+      if (stamp == null && (m.containsKey('time') || !hasMedia)) continue;
+      final time = stamp ?? DateTime.now().millisecondsSinceEpoch;
+      if (updatePreview &&
+          stamp != null &&
+          (latestTime == null || time >= latestTime)) {
         latestTime = time;
         latestPreview = preview;
       }
       final dir =
-          (myId != null && sender == myId)
+          sender == myId
               ? MessageDirection.outgoing
               : MessageDirection.incoming;
       final msg = MaxMessage(
@@ -257,32 +368,64 @@ class MessagesRepository {
       );
       final cid = m['cid'];
       final linked =
-          myId != null &&
           myId == client.myProfileId &&
           m['sender'] is int &&
           sender == myId &&
           cid is int &&
-          id != null &&
           await db.linkEchoByCid(
             chatId: chatId,
             owner: myId,
             cid: cid,
             serverId: id,
           );
+      if (!current()) return const [];
       if (linked) {
         await _mergeMediaLinks(chatId, id, attRaw);
       } else {
         await _storeReceived(msg);
       }
-      if (!linked && hasMedia && id != null) {
+      if (!linked && hasMedia) {
         await _persistAttaches(
           attRaw,
+          current: current,
           chatId: chatId,
           messageServerId: id,
           sender: sender,
         );
       }
       out.add(msg);
+    }
+    if (!current()) return const [];
+    if (oldest != null && newest != null) {
+      // Reopening/refreshing the same window must not undo pagination. If
+      // the latest page is disjoint, traverse the new gap before older rows.
+      final overlap =
+          sameRoute && oldest <= previous.newest && newest >= previous.oldest;
+      final keep = overlap && previous.oldest <= oldest && cursor == null;
+      _history[chatId] = (
+        serverId: reqChatId,
+        oldest: keep ? previous.oldest : oldest,
+        newest:
+            (overlap || cursor != null) &&
+                    previous != null &&
+                    previous.newest > newest
+                ? previous.newest
+                : newest,
+        more: keep ? previous.more : cursor == null || oldest < cursor,
+      );
+    } else if (raw.isEmpty && cursor != null && previous != null) {
+      _history[chatId] = (
+        serverId: reqChatId,
+        oldest: cursor,
+        newest: previous.newest,
+        more: false,
+      );
+    } else if (raw.isEmpty) {
+      _history.remove(chatId);
+    }
+    if (_syncArchive && current() && _history.containsKey(chatId)) {
+      await _checkpoint(chatId, current);
+      if (!current()) return const [];
     }
     if (out.isNotEmpty) {
       if (latestTime != null) {
@@ -436,8 +579,10 @@ class MessagesRepository {
     required int? sender,
     String? messageLocalId,
     int? messageServerId,
+    bool Function()? current,
   }) async {
     for (final r in raw) {
+      if (current != null && !current()) return;
       if (r is! Map || !isDisplayMedia(r)) continue;
       final m = r.map((k, v) => MapEntry(k.toString(), v));
       try {
@@ -681,7 +826,8 @@ class MessagesRepository {
     // Only bind the new route to an ACK for this sender and this send.
     // _serverMsgId checks all supplied chat IDs for agreement as wire integers.
     final messageId = _serverMsgId(res, route: route, owner: owner, cid: cid);
-    if (messageId == null || res['error'] != null ||
+    if (messageId == null ||
+        res['error'] != null ||
         (res['userId'] != null && maxWireInt(res['userId']) != peer)) {
       return;
     }
@@ -827,8 +973,11 @@ class MessagesRepository {
         throw unknown;
       }
       await _reconcileServerChatId(
-        result, route, targetChatId,
-        owner: owner, cid: request.cid,
+        result,
+        route,
+        targetChatId,
+        owner: owner,
+        cid: request.cid,
       );
       final destination = await db.chat(targetChatId);
       if (destination == null ||
@@ -1792,7 +1941,13 @@ class MessagesRepository {
           owner: owner,
           cid: cid,
         );
-        await _reconcileServerChatId(res, route, chatId, owner: owner, cid: cid);
+        await _reconcileServerChatId(
+          res,
+          route,
+          chatId,
+          owner: owner,
+          cid: cid,
+        );
         await db.updateMessageByLocalId(
           localId,
           serverId: serverId,
@@ -2133,17 +2288,21 @@ class MessagesRepository {
 
   /// A login contains a page, not the entire account. Only an explicit
   /// server status can hide a row that is outside that page.
-  Future<void> _onSyncedChats(List<dynamic> chats) {
+  Future<void> _onSyncedChats(List<dynamic> chats, {Object? expectedSession}) {
+    bool valid() =>
+        !_stopped &&
+        (expectedSession == null ||
+            identical(expectedSession, client.callSession));
     _serial = _serial
         .then((_) async {
-          if (_stopped) return;
+          if (!valid()) return;
           final owner = client.myProfileId;
           if (owner == null ||
               owner <= 0 ||
               await storage.readMyUserId() != owner) {
             return;
           }
-          if (_stopped || owner != client.myProfileId) return;
+          if (!valid() || owner != client.myProfileId) return;
           final byId = <int, Map>{};
           final self = chats.whereType<Map>().where((row) => row['id'] == 0);
           if (self.isNotEmpty) {
@@ -2163,7 +2322,7 @@ class MessagesRepository {
           final names = <int, int>{};
           final media = <Map>[];
           for (final entry in byId.entries) {
-            if (_stopped || owner != client.myProfileId) return;
+            if (!valid() || owner != client.myProfileId) return;
             try {
               final cm = entry.value;
               final id = entry.key;
@@ -2189,7 +2348,7 @@ class MessagesRepository {
               _log.w('Chat update skipped: ${e.runtimeType}');
             }
           }
-          if (_stopped) return;
+          if (!valid() || owner != client.myProfileId) return;
           _onChat.add(0);
           if (names.isNotEmpty) unawaited(_resolvePeerNames(names));
           await _ingestSyncedChats(media);
@@ -2203,6 +2362,12 @@ class MessagesRepository {
   Future<void> refreshChats() async {
     if (_stopped || client.currentState != MaxConnectionState.connected) {
       throw MaxNotConnected(uiText("Нет соединения"));
+    }
+    // No local IDs exist on a new device if LOGIN returned no rows and
+    // the first list request failed. Pull-to-refresh must retry that page.
+    if (_chatPages.retry && canLoadMoreChats) {
+      await loadMoreChats();
+      unawaited(restoreLoginHistory());
     }
     final ids =
         (await db.chats(includeArchived: true))

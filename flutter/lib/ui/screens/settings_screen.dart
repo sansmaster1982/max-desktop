@@ -53,7 +53,7 @@ part 'settings_windows_strings.dart';
 
 const _buildNumber = String.fromEnvironment(
   'MAXIM_BUILD_NUMBER',
-  defaultValue: '13077',
+  defaultValue: '13080',
 );
 
 Map<ThemeMode, String> get _themeLabels => {
