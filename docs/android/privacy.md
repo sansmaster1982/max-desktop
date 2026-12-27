@@ -2,7 +2,7 @@
 
 # Политика конфиденциальности MAXIM для Android
 
-Редакция от 27.12.2026 для MAXIM 1.3.0-beta.3, начиная со сборки 13070. Идентификатор приложения в Google Play — `one.maxim.maxim_messenger.mobile`.
+Редакция от 27.12.2026 для MAXIM 1.3.0-beta.3, начиная со сборки 13074. Идентификатор приложения в Google Play — `one.maxim.maxim_messenger.mobile`.
 
 **MAXIM** — неофициальный клиент мессенджера MAX. Для переписки и звонков вы входите в существующий профиль MAX. MAXIM не создаёт отдельную учётную запись. О том, как сам сервис обрабатывает данные, можно прочитать в [политике конфиденциальности MAX](https://legal.max.ru/pp).
 
@@ -79,7 +79,9 @@
 
 2. **Очистить отдельную переписку.** Откройте сведения о чате и выберите «Очистить историю». MAXIM удалит записи сообщений и вложений из локальной базы этого чата. Сообщения могут снова появиться при загрузке истории из MAX. Во вкладке «Звонки» можно отдельно очистить историю вызовов на устройстве.
 
-3. **Выйти из профиля.** В MAXIM выберите «Настройки» → «Выйти из аккаунта». При успешном выходе приложение удаляет сохранённые данные входа и запомненные пароли Dark Message текущего профиля. Локальная история, контакты, параметры защиты чатов, другие профили и идентификатор установки остаются на устройстве.
+3. **Выйти из профиля.** В MAXIM выберите «Настройки» → «Выйти из аккаунта». При успешном выходе MAXIM всегда удаляет данные входа и сохранённые черновики текущего профиля. По умолчанию удаляются и запомненные пароли Dark Message, в том числе для чатов с временно выключенным шифрованием.
+
+   Чтобы сохранить эти пароли, при выходе отметьте «Оставить пароли Dark Message на этом устройстве». Каждый раз флажок изначально снят. Пароли будут доступны после подтверждения входа в тот же аккаунт в этой копии MAXIM. Для переустановки нужна отдельная копия паролей. Если сеанс истёк или отозван, MAXIM удаляет запомненные пароли автоматически. Локальная история, контакты, параметры защиты чатов, другие профили и идентификатор установки остаются на устройстве.
 
 4. **Удалить локальные данные всех профилей.** В настройках Android откройте карточку MAXIM и выберите «Хранилище» → «Очистить хранилище» или «Удалить данные». Названия зависят от модели устройства. [Очистка кеша](https://support.google.com/android/answer/7431795?hl=ru) удаляет только временные файлы. Перед полной очисткой убедитесь, что вы сможете снова войти в MAX и знаете пароли защищённых чатов. Несохранённые в другом месте данные могут быть утрачены.
 
@@ -95,7 +97,7 @@
 
 # MAXIM for Android Privacy Policy
 
-Revised on 27 December 2026 for MAXIM 1.3.0-beta.3, starting with build 13070. The Google Play application ID is `one.maxim.maxim_messenger.mobile`.
+Revised on 27 December 2026 for MAXIM 1.3.0-beta.3, starting with build 13074. The Google Play application ID is `one.maxim.maxim_messenger.mobile`.
 
 **MAXIM** is an unofficial client for the MAX messaging service. To send messages and make calls, you sign in to your existing MAX account. MAXIM does not create a separate account. The [MAX Privacy Policy](https://legal.max.ru/pp) explains how the service processes your data.
 
@@ -172,7 +174,9 @@ If you share a QR code containing a protected Dark Message chat password, MAXIM 
 
 2. **Clear a chat.** Open the chat details and select “Clear history”. MAXIM removes the message and attachment records from the local database for that chat. Messages may reappear when the app loads the chat history from MAX. You can clear the call history on your device separately in the “Calls” tab.
 
-3. **Sign out of a profile.** In MAXIM, select “Settings” → “Sign out”. When you sign out successfully, the app removes the saved sign-in details and remembered Dark Message passwords for the current profile. Local history, contacts, chat protection settings, other profiles and the installation ID remain on your device.
+3. **Sign out of a profile.** In MAXIM, select “Settings” → “Sign out”. When you sign out successfully, MAXIM always removes the current profile’s sign-in details and saved drafts. By default, it also removes remembered Dark Message passwords, including those for chats where encryption is paused.
+
+   To keep these passwords, select “Keep Dark Message passwords on this device” when signing out. The box starts unchecked each time. You can use the passwords again after verifying your identity for the same account in this installation of MAXIM. Keep a separate copy before reinstalling the app. If your session expires or is revoked, MAXIM automatically removes remembered passwords. Local history, contacts, chat protection settings, other profiles and the installation ID remain on your device.
 
 4. **Delete local data for all profiles.** In Android settings, open the app information page for MAXIM and select “Storage” → “Clear storage” or “Clear data”. Labels vary by device. [Clearing the cache](https://support.google.com/android/answer/7431795?hl=en) removes only temporary files. Before clearing all app data, make sure you can sign back in to MAX and know the passwords for your protected chats. You may lose data you have not saved elsewhere.
 

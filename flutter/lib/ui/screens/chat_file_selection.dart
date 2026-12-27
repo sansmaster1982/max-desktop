@@ -9,13 +9,23 @@ bool _confirmed(MaxMessage m) =>
       MessageStatus.delivered,
     }.contains(m.status);
 
-bool _canSelect(MaxMessage m, DarkChat dark) =>
+bool _canSendFiles(MaxMessage m, DarkChat dark) =>
     dark.writable &&
     _confirmed(m) &&
     m.attaches.isNotEmpty &&
     m.text != protectedForwardLabel &&
     (m.attaches.every(isDarkFile) ||
         !isDarkMessage(m) && !m.attaches.any(isEncryptedMedia));
+
+bool _canSelect(MaxMessage m, DarkChat dark) =>
+    m.attaches.isNotEmpty
+        ? _canSendFiles(m, dark)
+        : dark.writable &&
+            !dark.enabled &&
+            _confirmed(m) &&
+            m.text.trim().isNotEmpty &&
+            m.text != protectedForwardLabel &&
+            !isDarkText(m.text);
 
 String _quote(MaxMessage m) {
   if (m.text.trim().isNotEmpty) return m.text;
@@ -44,6 +54,10 @@ extension _FileSelection on ChatScreenState {
     final single = marked.length == 1 ? marked.single : null;
     final files = _mediaOf(marked);
     final ordinary = marked.every((m) => !isDarkMessage(m));
+    final copyText =
+        !dark.enabled &&
+        ordinary &&
+        marked.any((m) => m.text.trim().isNotEmpty);
     return AppBar(
       leading: IconButton(
         tooltip: uiText("Отмена"),
@@ -53,6 +67,21 @@ extension _FileSelection on ChatScreenState {
       titleSpacing: 0,
       title: Text('${marked.length}'),
       actions: [
+        if (copyText)
+          IconButton(
+            icon: const Icon(Icons.copy),
+            tooltip: uiText("Копировать"),
+            onPressed: () async {
+              if (!_active(dark, revision) || dark.enabled) return;
+              // The history is chronological regardless of the order of taps.
+              final text = marked
+                  .map((m) => m.text)
+                  .where((line) => line.trim().isNotEmpty)
+                  .join('\n');
+              final copied = await _copyToClipboard(text);
+              if (copied && _active(dark, revision)) _mark(null, revision);
+            },
+          ),
         if (single != null && files.single.available.isNotEmpty)
           IconButton(
             icon: const Icon(Icons.save_alt),
@@ -67,6 +96,7 @@ extension _FileSelection on ChatScreenState {
             },
           ),
         if (OutgoingFiles.supported &&
+            marked.every((m) => m.attaches.isNotEmpty) &&
             (ordinary || marked.every((m) => m.attaches.every(isDarkFile))))
           IconButton(
             icon: const Icon(Icons.share_outlined),
@@ -100,8 +130,8 @@ extension _FileSelection on ChatScreenState {
     Object revision,
   ) {
     final ordinary = !dark.enabled && marked.every((m) => !isDarkMessage(m));
-    final canCopy =
-        marked.every((m) => _canSelect(m, dark)) &&
+    final canCopyFiles =
+        marked.every((m) => _canSendFiles(m, dark)) &&
         (marked.every((m) => m.attaches.every(isDarkFile)) ||
             marked.every((m) => !isDarkMessage(m)));
     return Material(
@@ -129,7 +159,7 @@ extension _FileSelection on ChatScreenState {
                   label: Text(uiText("Ответить")),
                 ),
               ),
-            if (!ordinary && canCopy)
+            if (!ordinary && canCopyFiles)
               Expanded(
                 child: TextButton.icon(
                   onPressed: () {
@@ -140,7 +170,7 @@ extension _FileSelection on ChatScreenState {
                   label: Text(uiText("В этот чат")),
                 ),
               ),
-            if (ordinary || canCopy)
+            if (ordinary || canCopyFiles)
               Expanded(
                 child: TextButton.icon(
                   onPressed: () {
@@ -296,7 +326,7 @@ extension _FileSelection on ChatScreenState {
       (m) => m.attaches.isNotEmpty && m.attaches.every(isDarkFile),
     );
     if (protected || dark.enabled) {
-      if (messages.every((m) => _canSelect(m, dark))) {
+      if (messages.every((m) => _canSendFiles(m, dark))) {
         _pickFileTarget(_mediaOf(messages), revision);
       }
       return;

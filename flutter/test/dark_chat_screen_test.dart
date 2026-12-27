@@ -34,13 +34,37 @@ class _History extends ChatHistoryController {
 
 class _Chat extends DarkChat {
   _Chat() : super(binding: () async => 'maxim_dm_v1_1_chat_42');
+  int reads = 0;
 
   @override
   Future<String?> reveal(
     String packet,
     Object revision,
     bool Function() visible,
-  ) async => 'Только в этом чате';
+  ) async {
+    reads++;
+    return 'Только в этом чате';
+  }
+}
+
+class _PendingHistory extends _History {
+  @override
+  Future<List<MaxMessage>> build(int chatId) async => [
+    MaxMessage(
+      chatId: chatId,
+      localId: 'one-local-row',
+      text: 'AQE${'A' * 61}',
+      timeMs: 10000,
+      direction: MessageDirection.outgoing,
+      status: MessageStatus.pending,
+    ),
+  ];
+
+  void acknowledge() {
+    state = AsyncData([
+      state.requireValue.single.copyWith(id: 123, status: MessageStatus.sent),
+    ]);
+  }
 }
 
 class _RetryHistory extends ChatHistoryController {
@@ -70,6 +94,33 @@ class _RetryHistory extends ChatHistoryController {
 }
 
 void main() {
+  testWidgets('Server acknowledgement keeps a decrypted row mounted', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final dark = _Chat();
+    await dark.ready;
+    await tester.runAsync(() => dark.configure(dark.revision, 'тест'));
+    final history = _PendingHistory();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          chatsListProvider.overrideWith(_Chats.new),
+          chatHistoryProvider.overrideWith(() => history),
+          darkChatProvider(42).overrideWith((_) => dark),
+        ],
+        child: const MaterialApp(home: ChatScreen(chatId: 42)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Только в этом чате'), findsOneWidget);
+    expect(dark.reads, 1);
+    history.acknowledge();
+    await tester.pumpAndSettle();
+    expect(find.text('Только в этом чате'), findsOneWidget);
+    expect(dark.reads, 1);
+  });
+
   testWidgets('Held bubbles require their own explicit confirmation', (
     tester,
   ) async {

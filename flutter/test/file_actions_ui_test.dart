@@ -12,6 +12,7 @@ import 'package:maxim_messenger/data/max/models/attach.dart';
 import 'package:maxim_messenger/data/max/models/chat.dart';
 import 'package:maxim_messenger/data/max/models/message.dart';
 import 'package:maxim_messenger/data/max/models/upload_input.dart';
+import 'package:maxim_messenger/data/repositories/messages_repository.dart';
 import 'package:maxim_messenger/state/chats_controller.dart';
 import 'package:maxim_messenger/state/dark_chat.dart';
 import 'package:maxim_messenger/state/providers.dart';
@@ -43,8 +44,23 @@ class _Chats extends ChatsListController {
   ];
 }
 
+class _ForwardLog extends Fake implements MessagesRepository {
+  final sent = <(int, int, int)>[];
+  @override
+  Future<void> forwardMessage({
+    required int sourceChatId,
+    required int messageId,
+    required int targetChatId,
+    required bool Function() current,
+  }) async {
+    expect(current(), isTrue);
+    sent.add((sourceChatId, messageId, targetChatId));
+  }
+}
+
 class _History extends ChatHistoryController {
-  _History(this.folder, this.relay, this.targets);
+  _History(this.folder, this.relay, this.targets, this.rows);
+  final List<MaxMessage>? rows;
   final List<int>? targets;
   late int destination;
   final String folder;
@@ -52,6 +68,7 @@ class _History extends ChatHistoryController {
   @override
   Future<List<MaxMessage>> build(int chatId) async {
     destination = chatId;
+    if (rows != null) return rows!;
     if (targets != null) {
       return [
         MaxMessage(
@@ -134,6 +151,8 @@ Future<void> _open(
   String folder = r'C:\QA',
   List<UploadInput>? relay,
   List<int>? targets,
+  List<MaxMessage>? rows,
+  _ForwardLog? forward,
 }) async {
   FlutterSecureStorage.setMockInitialValues({});
   t.view.devicePixelRatio = 1;
@@ -149,8 +168,10 @@ Future<void> _open(
         maxClientProvider.overrideWithValue(_Client()),
         chatsListProvider.overrideWith(_Chats.new),
         chatHistoryProvider.overrideWith(
-          () => _History(folder, relay ?? [], targets),
+          () => _History(folder, relay ?? [], targets, rows),
         ),
+        if (forward != null)
+          messagesRepositoryProvider.overrideWith((_) async => forward),
         darkChatProvider.overrideWith(
           (_, id) => DarkChat(binding: () async => 'maxim_dm_v1_18_chat_$id'),
         ),
@@ -158,6 +179,47 @@ Future<void> _open(
       child: const MaterialApp(home: ChatScreen(chatId: 42)),
     ),
   );
+  await t.pumpAndSettle();
+}
+
+const _link = 'https://example.org/';
+const _mixed = [
+  MaxMessage(
+    id: 95,
+    chatId: 42,
+    text: 'Начало',
+    timeMs: 1000,
+    direction: MessageDirection.incoming,
+    status: MessageStatus.read,
+  ),
+  MaxMessage(
+    id: 12,
+    chatId: 42,
+    text: 'Подпись',
+    timeMs: 2000,
+    direction: MessageDirection.outgoing,
+    status: MessageStatus.delivered,
+    attaches: [MaxAttach(type: MaxAttachType.file, fileName: 'demo.pdf')],
+  ),
+  MaxMessage(
+    id: 56,
+    chatId: 42,
+    text: '',
+    timeMs: 3000,
+    direction: MessageDirection.incoming,
+    attaches: [MaxAttach(type: MaxAttachType.file, fileName: 'paper.txt')],
+  ),
+  MaxMessage(
+    id: 57,
+    chatId: 42,
+    text: _link,
+    timeMs: 4000,
+    direction: MessageDirection.outgoing,
+  ),
+];
+
+Future<void> _toggle(WidgetTester t, String label) async {
+  await t.tapAt(t.getCenter(find.text(label)));
   await t.pumpAndSettle();
 }
 
@@ -187,6 +249,177 @@ void main() {
     TargetPlatform.iOS,
   });
   final desktop = TargetPlatformVariant.only(TargetPlatform.windows);
+
+  testWidgets(
+    'Long press text, toggle rows and left circles, copy in chat order',
+    (t) async {
+      final copies = <String>[];
+      final messenger = t.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copies.add(call.arguments['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await _open(t, rows: _mixed);
+      await t.longPress(find.text(_link));
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Копировать'), findsOneWidget);
+      expect(find.byTooltip('Другие действия'), findsOneWidget);
+      expect(find.byTooltip('Поделиться'), findsNothing);
+      expect(find.byIcon(Icons.radio_button_unchecked), findsNWidgets(3));
+      expect(t.getCenter(find.byIcon(Icons.check_circle)).dx, lessThan(38));
+      final paperCenter = t.getCenter(find.text('paper.txt'));
+      await t.tapAt(Offset(17, paperCenter.dy));
+      await t.pumpAndSettle();
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+      await _toggle(t, 'paper.txt');
+      await _toggle(t, 'demo.pdf');
+      await _toggle(t, 'Начало');
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(3));
+      await _toggle(t, 'paper.txt');
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(4));
+      expect(find.byTooltip('Поделиться'), findsNothing);
+      await t.tap(find.byTooltip('Копировать'));
+      await t.pumpAndSettle();
+      expect(copies, ['Начало\nПодпись\n$_link']);
+      expect(find.byIcon(Icons.check_circle), findsNothing);
+      expect(find.byType(ChatInput), findsOneWidget);
+      expect(t.takeException(), isNull);
+    },
+    variant: mobile,
+  );
+
+  testWidgets('A clipboard error leaves selected text available for retry', (
+    t,
+  ) async {
+    final messenger = t.binding.defaultBinaryMessenger;
+    var attempts = 0;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        if (attempts++ == 0) throw PlatformException(code: 'clipboard-denied');
+        expect(call.arguments['text'], 'Начало\n$_link');
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await _open(t, rows: _mixed);
+    await t.longPress(find.text(_link));
+    await t.pumpAndSettle();
+    await _toggle(t, 'Начало');
+    await t.tap(find.byTooltip('Копировать'));
+    await t.pumpAndSettle();
+    expect(find.text('Не удалось скопировать текст.'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+    await t.tap(find.byTooltip('Копировать'));
+    await t.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.byIcon(Icons.check_circle), findsNothing);
+    expect(t.takeException(), isNull);
+  }, variant: mobile);
+
+  testWidgets('Long pressing a photo also lets the user select text', (
+    t,
+  ) async {
+    await _open(
+      t,
+      rows: [
+        _mixed.first,
+        _mixed[1].copyWith(
+          attaches: const [
+            MaxAttach(type: MaxAttachType.photo, fileName: 'demo.jpg'),
+          ],
+        ),
+      ],
+    );
+    await t.longPress(find.byIcon(Icons.image_outlined));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Копировать'), findsOneWidget);
+    await _toggle(t, 'Начало');
+    expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+    await _tap(t, 'Переслать');
+    final picker = t.widget<ForwardPickerScreen>(
+      find.byType(ForwardPickerScreen),
+    );
+    expect(picker.messageIds, [95, 12]);
+    expect(picker.attachmentCount, 1);
+    expect(t.takeException(), isNull);
+  }, variant: mobile);
+
+  testWidgets(
+    'Mixed forwarding uses the original IDs and one explicit confirmation',
+    (t) async {
+      final log = _ForwardLog();
+      await _open(t, rows: _mixed, forward: log);
+      await t.longPress(find.text('demo.pdf'));
+      await t.pumpAndSettle();
+      await _toggle(t, _link);
+      await _toggle(t, 'Начало');
+      await _tap(t, 'Переслать');
+      final picker = t.widget<ForwardPickerScreen>(
+        find.byType(ForwardPickerScreen),
+      );
+      expect(picker.messageIds, [95, 12, 57]);
+      expect(picker.attachmentCount, 1);
+      await _tap(t, 'Встречи');
+      expect(log.sent, isEmpty);
+      expect(find.text('Переслать выбранные сообщения (3)?'), findsOneWidget);
+      await _tap(t, 'Переслать');
+      expect(log.sent, [(42, 95, 22), (42, 12, 22), (42, 57, 22)]);
+      expect(t.takeException(), isNull);
+    },
+    variant: mobile,
+  );
+
+  testWidgets(
+    'Pending, protected and encrypted rows cannot join a normal selection',
+    (t) async {
+      final first = _mixed.first;
+      await _open(
+        t,
+        rows: [
+          first,
+          first.copyWith(id: 2, text: 'Ждём', status: MessageStatus.pending),
+          first.copyWith(id: 3, text: 'AQE${'A' * 80}'),
+          first.copyWith(id: 4, text: '🔒 Dark Message'),
+          first.copyWith(
+            id: 5,
+            text: '',
+            attaches: const [
+              MaxAttach(type: MaxAttachType.file, fileName: 'test.darkm'),
+            ],
+          ),
+        ],
+      );
+      await t.longPress(find.text('Начало'));
+      await t.pumpAndSettle();
+      expect(find.byIcon(Icons.radio_button_unchecked), findsNothing);
+      await _toggle(t, 'Ждём');
+      await _toggle(t, 'Открыть .darkm');
+      expect(find.byIcon(Icons.check_circle), findsOneWidget);
+      await _toggle(t, 'Начало');
+      expect(find.byType(ChatInput), findsOneWidget);
+      expect(t.takeException(), isNull);
+    },
+    variant: mobile,
+  );
+
+  testWidgets('Right-click text keeps file-only actions hidden', (t) async {
+    await _open(t, rows: _mixed);
+    await _right(t, 'Начало');
+    expect(find.text('Копировать'), findsOneWidget);
+    expect(find.text('Переслать'), findsOneWidget);
+    expect(find.text('Отправить в этот чат'), findsNothing);
+    expect(find.text('Поделиться'), findsNothing);
+    await _tap(t, 'Выбрать');
+    expect(find.byIcon(Icons.check_circle), findsOneWidget);
+    expect(t.takeException(), isNull);
+  }, variant: desktop);
 
   testWidgets(
     'Long press offers a quote, multi-forward and share without destroying draft',

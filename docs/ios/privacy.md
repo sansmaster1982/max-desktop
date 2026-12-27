@@ -60,9 +60,11 @@ MAXIM распознаёт QR-коды на устройстве. При под�
 
 **Очистка истории.** В информации о чате нажмите «Очистить историю». MAXIM удалит записи о сообщениях и вложениях этого чата из локальной базы. Сообщения могут снова загрузиться из MAX. Историю звонков можно очистить отдельно в меню вкладки «Звонки».
 
-**Выход и удаление приложения.** В MAXIM выберите «Настройки» → «Выйти из аккаунта». При успешном выходе приложение удаляет сохранённые данные входа и запомненные пароли чатов текущего профиля. Локальная история, контакты, параметры защиты чатов, другие профили и идентификатор установки остаются.
+**Выход и удаление приложения.** В MAXIM выберите «Настройки» → «Выйти из аккаунта». При успешном выходе MAXIM всегда удаляет данные входа и сохранённые черновики текущего профиля. По умолчанию удаляются и запомненные пароли Dark Message, в том числе для чатов с временно выключенным шифрованием.
 
-Перед удалением MAXIM убедитесь, что сможете снова войти в MAX и помните пароли чатов. Выйдите из каждого профиля. Чтобы удалить приложение с его локальными документами и базами, выберите в iOS «Удалить приложение». При сгрузке приложения документы сохраняются. Отдельные записи в связке ключей и переданные другим приложениям копии могут сохраниться и после удаления.
+Чтобы сохранить эти пароли, при выходе отметьте «Оставить пароли Dark Message на этом устройстве». Каждый раз флажок изначально снят. Пароли будут доступны после подтверждения входа в тот же аккаунт в этой копии MAXIM. Для переустановки нужна отдельная копия паролей. Если сеанс истёк или отозван, MAXIM удаляет запомненные пароли автоматически. Локальная история, контакты, параметры защиты чатов, другие профили и идентификатор установки остаются на устройстве.
+
+Перед удалением MAXIM убедитесь, что сможете снова войти в MAX и помните пароли чатов. Выйдите из каждого профиля, оставив флажок сохранения паролей снятым. Чтобы удалить приложение с его локальными документами и базами, выберите в iOS «Удалить приложение». При сгрузке приложения документы сохраняются. Отдельные записи в связке ключей и переданные другим приложениям копии могут сохраниться и после удаления.
 
 **В сервисе MAX.** Выход из MAXIM и удаление приложения не закрывают аккаунт MAX. Для удаления профиля воспользуйтесь [инструкцией MAX](https://help.max.ru/help/account/dostup_k_prophilyu/kak_udalit_svoi_prophil_v_max). Сроки хранения данных на серверах определяет MAX согласно своей политике.
 
@@ -134,9 +136,11 @@ MAXIM reads QR codes on your device. If you approve a sign-in on another device,
 
 **Clearing history.** Open the chat details and tap “Clear history”. MAXIM removes message and attachment records for that chat from its local database. Messages may reappear when the app loads history from MAX. You can clear the call history separately from the menu in the “Calls” tab.
 
-**Signing out and deleting the app.** In MAXIM, select “Settings” → “Sign out”. After a successful sign-out, the app removes saved sign-in details and remembered chat passwords for the current profile. Local history, contacts, chat protection settings, other profiles and the installation ID remain.
+**Signing out and deleting the app.** In MAXIM, select “Settings” → “Sign out”. When you sign out successfully, MAXIM always removes the current profile’s sign-in details and saved drafts. By default, it also removes remembered Dark Message passwords, including those for chats where encryption is paused.
 
-Before deleting MAXIM, make sure you can sign back in to MAX and know your chat passwords. Sign out of each profile. To remove the app and its local documents and databases, choose “Delete App” in iOS. Offloading the app keeps its documents. Some Keychain entries and copies shared with other apps may remain after deletion.
+To keep these passwords, select “Keep Dark Message passwords on this device” when signing out. The box starts unchecked each time. You can use the passwords again after verifying your identity for the same account in this installation of MAXIM. Keep a separate copy before reinstalling the app. If your session expires or is revoked, MAXIM automatically removes remembered passwords. Local history, contacts, chat protection settings, other profiles and the installation ID remain on your device.
+
+Before deleting MAXIM, make sure you can sign back in to MAX and know your chat passwords. Sign out of each profile and leave the option to keep passwords unchecked. To remove the app and its local documents and databases, choose “Delete App” in iOS. Offloading the app keeps its documents. Some Keychain entries and copies shared with other apps may remain after deletion.
 
 **On MAX.** Signing out of MAXIM or deleting the app does not close your MAX account. To delete your profile, follow the [MAX instructions](https://help.max.ru/help/account/dostup_k_prophilyu/kak_udalit_svoi_prophil_v_max). MAX sets its server retention periods under its own policy.
 

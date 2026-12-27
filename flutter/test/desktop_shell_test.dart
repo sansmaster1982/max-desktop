@@ -211,6 +211,59 @@ void main() {
     variant: _windows,
   );
   testWidgets(
+    'Default Windows Enter sends exactly once in ordinary and protected chats',
+    (t) async {
+      await _open(t);
+      await t.tap(find.text('Мастерская'));
+      await t.pumpAndSettle();
+      final scope = ProviderScope.containerOf(
+        t.element(_composer),
+        listen: false,
+      );
+      final history = scope.read(chatHistoryProvider(1).notifier) as _History;
+      final dark = scope.read(darkChatProvider(1));
+      for (final protect in [false, true]) {
+        if (protect) {
+          await t.runAsync(() => dark.configure(dark.revision, 'test-only'));
+          await t.pumpAndSettle();
+        }
+        expect(t.widget<ChatInput>(find.byType(ChatInput)).protected, protect);
+        final field = t.widget<TextField>(_composer);
+        await t.enterText(_composer, 'раз два');
+        field.controller!.selection = const TextSelection(
+          baseOffset: 4,
+          extentOffset: 3,
+        );
+        await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await t.sendKeyEvent(LogicalKeyboardKey.enter);
+        await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        expect(field.controller!.text, 'раз\nдва');
+        expect(field.controller!.selection.baseOffset, 4);
+        expect(history.sent, isEmpty);
+        await t.sendKeyDownEvent(LogicalKeyboardKey.enter);
+        expect(field.controller!.text, isEmpty);
+        expect(field.focusNode!.hasFocus, isTrue);
+        await t.enterText(_composer, 'ещё');
+        await t.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+        await t.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        expect(field.controller!.text, 'ещё');
+        // The Windows simulator maps both Enter keys to VK_RETURN.
+        await t.sendKeyEvent(
+          LogicalKeyboardKey.enter,
+          physicalKey: PhysicalKeyboardKey.numpadEnter,
+        );
+        await t.sendKeyEvent(LogicalKeyboardKey.enter);
+        await t.pumpAndSettle();
+        expect(history.sent, [('раз\nдва', null), ('ещё', null)]);
+        expect(field.controller!.text, isEmpty);
+        history.sent.clear();
+      }
+      expect(t.takeException(), isNull);
+    },
+    variant: _windows,
+  );
+
+  testWidgets(
     'Windows drafts are per conversation and clear after Ctrl+Enter',
     (t) async {
       await _open(t);

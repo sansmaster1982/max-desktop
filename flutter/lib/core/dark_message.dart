@@ -8,7 +8,70 @@ import 'package:maxim_messenger/l10n/strings.dart';
 import 'package:cryptography/dart.dart' show DartPbkdf2;
 import 'package:unorm_dart/unorm_dart.dart' as unorm;
 
+import 'chat_text_key_stub.dart'
+    if (dart.library.ui) 'chat_text_key_android.dart'
+    as chat_key;
+import 'native_message_key.dart';
+
 part 'dark_chat_qr.dart';
+
+class _ProviderUnavailable implements Exception {
+  const _ProviderUnavailable();
+}
+
+/// A single outgoing v1 text packet. No draft or chat identifier is needed
+/// while preparing it. A second caller cannot claim the same key and nonce.
+final class PreparedDarkText {
+  PreparedDarkText._(String phrase) {
+    ready = _prepare(phrase);
+  }
+
+  final _headerBytes = DarkMessage._newHeader(DarkMessage._text);
+  late final Future<void> ready;
+  SecretKey? _key;
+  bool _claimed = false;
+  bool _disposed = false;
+  bool get discarded => _disposed;
+
+  Future<void> _prepare(String phrase) async {
+    try {
+      final key = await DarkMessage._outgoingKey(
+        phrase,
+        Uint8List.sublistView(_headerBytes, 2, 18),
+      );
+      if (_disposed) {
+        key.destroy();
+      } else {
+        _key = key;
+      }
+    } catch (_) {
+      // A draft may never be sent. Surface errors only to the sender.
+      dispose();
+    }
+  }
+
+  Future<String> seal(String text) async {
+    if (_claimed || _disposed) throw DarkMessage._invalid;
+    _claimed = true;
+    try {
+      if (text.length > 4096) throw DarkMessage._invalid;
+      final data = DarkMessage._encode(text);
+      if (data.length > 4096) throw DarkMessage._invalid;
+      await ready;
+      final key = _key;
+      if (_disposed || key == null) throw DarkMessage._invalid;
+      return base64Encode(await DarkMessage._sealBody(_headerBytes, data, key));
+    } finally {
+      dispose();
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _key?.destroy();
+    _key = null;
+  }
+}
 
 /// Dark Message v1. No storage or network access. The version and type are
 /// outside the authenticated body, so never use them to auto-open a file.
@@ -26,20 +89,67 @@ abstract final class DarkMessage {
     'Invalid Dark Message data or passphrase',
   );
 
-  static Future<String> encryptText(String text, String passphrase) =>
-      Isolate.run(() async {
-        if (text.length > _maxText) throw _invalid;
-        final data = _encode(text);
-        if (data.length > _maxText) throw _invalid;
-        return base64Encode(await _seal(_text, data, passphrase));
-      });
+  static PreparedDarkText prepareText(String passphrase) =>
+      PreparedDarkText._(passphrase);
 
-  static Future<String> decryptText(String text, String passphrase) =>
-      Isolate.run(() async {
-        final packet = _decodeBase64(text);
-        final (_, data) = await _open(packet, passphrase, textOnly: true);
-        return _decode(data);
-      });
+  static Future<SecretKey> _outgoingKey(String phrase, Uint8List salt) async {
+    if (phrase.isEmpty) throw _invalid;
+    if (chat_key.available && phrase.length <= 4096) {
+      final bytes = await chat_key.derive(
+        _encode(phrase),
+        salt,
+        outgoing: true,
+      );
+      if (bytes != null) {
+        return SecretKeyData(bytes, overwriteWhenDestroyed: true);
+      }
+    }
+    return Isolate.run(() => _key(phrase, salt, message: true));
+  }
+
+  static Future<String> encryptText(String text, String passphrase) {
+    if (text.length <= 4096 &&
+        chat_key.available &&
+        utf8.encode(text).length <= 4096) {
+      return prepareText(passphrase).seal(text);
+    }
+    return Isolate.run(() async {
+      if (text.length > _maxText) throw _invalid;
+      final data = _encode(text);
+      if (data.length > _maxText) throw _invalid;
+      return base64Encode(await _seal(_text, data, passphrase));
+    });
+  }
+
+  static Future<String> decryptText(String text, String passphrase) async {
+    // Only small chat bubbles use the serial Android background channel.
+    // Keep the portable reader for files, large input and older runtimes.
+    if (text.length <= 8192 &&
+        passphrase.length <= 4096 &&
+        chat_key.available) {
+      try {
+        return await _readText(text, passphrase, android: true);
+      } on _ProviderUnavailable {
+        // An authentication failure must never trigger a second attempt.
+      }
+    }
+    return Isolate.run(() => _readText(text, passphrase));
+  }
+
+  static Future<String> _readText(
+    String text,
+    String passphrase, {
+    bool android = false,
+  }) async {
+    final packet = _decodeBase64(text);
+    final (_, data) = await _open(
+      packet,
+      passphrase,
+      textOnly: true,
+      android: android,
+    );
+    return _decode(data);
+  }
 
   /// Photos are sent unmodified inside named documents.
   static Future<Uint8List> encryptDocument(
@@ -145,17 +255,28 @@ abstract final class DarkMessage {
     }
   }
 
-  static Future<SecretKey> _key(String passphrase, Uint8List salt) async {
+  static Future<SecretKey> _key(
+    String passphrase,
+    Uint8List salt, {
+    bool message = false,
+  }) async {
     if (passphrase.isEmpty) throw _invalid;
-    final password = SecretKeyData(
-      _encode(passphrase),
-      overwriteWhenDestroyed: true,
-    );
+    final encoded = _encode(passphrase);
+    // _seal and _open already run off the UI thread here. Keep the separate
+    // QR implementation unchanged. Android has its own background channel.
+    if (message && NativeMessageKey.supported) {
+      final raw = NativeMessageKey.derive(encoded, salt);
+      if (raw != null) {
+        encoded.fillRange(0, encoded.length, 0);
+        return SecretKeyData(raw, overwriteWhenDestroyed: true);
+      }
+    }
+    final password = SecretKeyData(encoded, overwriteWhenDestroyed: true);
     try {
       return await DartPbkdf2(
         macAlgorithm: Hmac.sha512(),
-        iterations: 600000,
-        bits: 256,
+        iterations: NativeMessageKey.rounds,
+        bits: NativeMessageKey.size * 8,
         pauseFrequency: 0, // Already running in a worker isolate.
       ).deriveKey(secretKey: password, nonce: salt);
     } finally {
@@ -163,32 +284,51 @@ abstract final class DarkMessage {
     }
   }
 
+  static Uint8List _newHeader(int kind) {
+    final random = Random.secure();
+    final header =
+        Uint8List(_header)
+          ..[0] = _version
+          ..[1] = kind;
+    for (var i = 2; i < _header; i++) {
+      header[i] = random.nextInt(256);
+    }
+    return header;
+  }
+
   static Future<Uint8List> _seal(
     int kind,
     Uint8List data,
     String passphrase,
   ) async {
-    final random = Random.secure();
-    final packet =
-        Uint8List(_overhead + data.length)
-          ..[0] = _version
-          ..[1] = kind;
-    for (var i = 2; i < _header; i++) {
-      packet[i] = random.nextInt(256);
-    }
-    final key = await _key(passphrase, Uint8List.sublistView(packet, 2, 18));
+    final header = _newHeader(kind);
+    final key = await _key(
+      passphrase,
+      Uint8List.sublistView(header, 2, 18),
+      message: true,
+    );
     try {
-      final box = await AesGcm.with256bits().encrypt(
-        data,
-        secretKey: key,
-        nonce: Uint8List.sublistView(packet, 18, _header),
-      );
-      return packet
-        ..setRange(_header, packet.length - _tag, box.cipherText)
-        ..setRange(packet.length - _tag, packet.length, box.mac.bytes);
+      return await _sealBody(header, data, key);
     } finally {
       key.destroy();
     }
+  }
+
+  static Future<Uint8List> _sealBody(
+    Uint8List header,
+    Uint8List data,
+    SecretKey key,
+  ) async {
+    final box = await AesGcm.with256bits().encrypt(
+      data,
+      secretKey: key,
+      nonce: Uint8List.sublistView(header, 18, _header),
+    );
+    final packet = Uint8List(_overhead + data.length);
+    return packet
+      ..setRange(0, _header, header)
+      ..setRange(_header, packet.length - _tag, box.cipherText)
+      ..setRange(packet.length - _tag, packet.length, box.mac.bytes);
   }
 
   static Uint8List _decodeBase64(String value) {
@@ -235,6 +375,7 @@ abstract final class DarkMessage {
     String passphrase, {
     bool textOnly = false,
     bool strict = false,
+    bool android = false,
   }) async {
     _checkSize(payload);
     var packet = _stripPrefix(payload);
@@ -249,7 +390,16 @@ abstract final class DarkMessage {
         (textOnly && kind != _text)) {
       throw _invalid;
     }
-    final key = await _key(passphrase, Uint8List.sublistView(packet, 2, 18));
+    final salt = Uint8List.sublistView(packet, 2, 18);
+    final SecretKey key;
+    if (android && textOnly) {
+      if (passphrase.isEmpty) throw _invalid;
+      final bytes = await chat_key.derive(_encode(passphrase), salt);
+      if (bytes == null) throw const _ProviderUnavailable();
+      key = SecretKeyData(bytes, overwriteWhenDestroyed: true);
+    } else {
+      key = await _key(passphrase, salt, message: true);
+    }
     final nonce = Uint8List.sublistView(packet, 18, _header);
     final cipher = AesGcm.with256bits();
     try {

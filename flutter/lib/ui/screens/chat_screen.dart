@@ -344,7 +344,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
         m.id != null &&
         ref.read(messagePinProvider(widget.chatId)).valueOrNull == m.id;
     final canSave = media.available.isNotEmpty;
-    final canSendFiles = _canSelect(m, dark);
+    final canSendFiles = _canSendFiles(m, dark);
     final canShare = canSendFiles && OutgoingFiles.supported;
     if (!more &&
         anchor == null &&
@@ -616,12 +616,27 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
-  Future<void> _copyToClipboard(String text) async {
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(uiText("Скопировано"))));
+  Future<bool> _copyToClipboard(String text) async {
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      copied = true;
+    } on PlatformException {
+      // Leave the selection intact so a failed copy can be retried.
+    } on MissingPluginException {
+      // The current runtime does not have a clipboard.
+    }
+    if (!mounted) return false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          copied
+              ? uiText("Скопировано")
+              : uiText("Не удалось скопировать текст."),
+        ),
+      ),
+    );
+    return copied;
   }
 
   @override
@@ -953,19 +968,31 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
                         sendOnEnter: sendOnEnter,
                         protected: dark.enabled,
                         enabled: dark.writable,
+                        onProtectedDraftChanged: (active) {
+                          if (active) {
+                            unawaited(dark.prepareText(revision));
+                          } else {
+                            dark.cancelPreparation(revision);
+                          }
+                        },
                         onSend: (text) async {
+                          // Consume the reply once, even if the next send
+                          // happens before a rebuild or network acknowledgement.
+                          final quote =
+                              identical(_replyRevision, revision)
+                                  ? _replyTo
+                                  : null;
+                          if (quote != null) setState(() => _replyTo = null);
+                          // Show the local pending row without waiting for
+                          // a server acknowledgement or scrolling twice.
+                          _scrollToEnd();
                           await ctrl.send(
                             text,
                             revision: revision,
-                            replyToId: reply?.id,
+                            replyToId: quote?.id,
                             replyToPreview:
-                                reply == null ? null : _quote(reply),
+                                quote == null ? null : _quote(quote),
                           );
-                          if (!mounted || !dark.current(revision)) return;
-                          if (_replyTo == reply) {
-                            setState(() => _replyTo = null);
-                          }
-                          _scrollToEnd();
                         },
                         onTypingChanged:
                             dark.enabled || !showTyping
@@ -1116,7 +1143,7 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
                         videoLinks:
                             !selecting &&
                                     dark.writable &&
-                                    _canSelect(m, dark) &&
+                                    _canSendFiles(m, dark) &&
                                     !isDarkMessage(m) &&
                                     m.text != protectedForwardLabel
                                 ? (
@@ -1204,6 +1231,8 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
       return ListView.builder(
         findChildIndexCallback: (key) => positions[key],
         controller: _scroll,
+        // Offscreen bubbles otherwise queue costly reads ahead of visible text.
+        cacheExtent: dark.unlocked ? 0.0 : null,
         reverse: true,
         padding: const EdgeInsets.symmetric(vertical: 8),
         itemCount: items.length,

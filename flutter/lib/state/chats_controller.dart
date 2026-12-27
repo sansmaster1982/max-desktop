@@ -134,9 +134,19 @@ final darkChatProvider = ChangeNotifierProvider.family<DarkChat, int>((
   DateTime? paused;
   const delay = Duration(minutes: 1);
   void startLockTimer() {
+    chat.pauseReading();
     paused = DateTime.now();
     timer?.cancel();
     timer = Timer(delay, chat.lockForBackground);
+  }
+
+  void showChat() {
+    if (paused != null && DateTime.now().difference(paused!) >= delay) {
+      chat.lockForBackground();
+    }
+    // A restored window may be visible but inactive in split screen.
+    // Leave the lock timer and password restoration to onResume.
+    chat.resumeReading();
   }
 
   final listener = AppLifecycleListener(
@@ -150,13 +160,12 @@ final darkChatProvider = ChangeNotifierProvider.family<DarkChat, int>((
     // Windows reaches hidden when minimized and never transitions to paused.
     onHide: onWindows ? startLockTimer : null,
     onPause: onWindows ? null : startLockTimer,
+    onShow: showChat,
     onResume: () {
       timer?.cancel();
-      if (paused != null && DateTime.now().difference(paused!) >= delay) {
-        chat.lockForBackground();
-      }
+      showChat();
       // The timer may have fired even if the device clock moved backwards.
-      if (chat.remembered && !chat.unlocked) ref.invalidateSelf();
+      if (chat.needsRestore) ref.invalidateSelf();
       paused = null;
     },
   );
@@ -211,11 +220,11 @@ class ChatHistoryController extends FamilyAsyncNotifier<List<MaxMessage>, int> {
   }) async {
     final dark = ref.read(darkChatProvider(_chatId));
     final repo = await ref.read(messagesRepositoryProvider.future);
-    await dark.dispatch(
+    await dark.queueText(
       revision: revision,
       text: text,
       ordinaryOnly: forwarding || replyToId != null || replyToPreview != null,
-      deliver: (body, _) async {
+      deliver: (body) async {
         await repo.sendText(
           _chatId,
           body,

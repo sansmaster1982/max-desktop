@@ -673,12 +673,7 @@ class AppDatabase {
         if (m.id != null) m.id!: m,
     };
     final attachments = Map<MaxMessage, List<MaxAttach>>.identity();
-    final attRows = await _db.query(
-      'attachments',
-      where: 'chat_id = ?',
-      whereArgs: [chatId],
-      orderBy: 'rowid_pk ASC',
-    );
+    final attRows = await _historyAttachments(chatId, base);
     for (final r in _visibleAttachments(attRows)) {
       final lid = r['message_local_id'] as String?;
       final sid = (r['message_server_id'] as num?)?.toInt();
@@ -689,6 +684,44 @@ class AppDatabase {
     return [
       for (final m in base) m.copyWith(attaches: attachments[m] ?? const []),
     ];
+  }
+
+  Future<List<_AttachRow>> _historyAttachments(
+    int chatId,
+    List<MaxMessage> messages,
+  ) async {
+    // At most two keys per message plus chat_id, below SQLite's 999 binds.
+    const chunkSize = 450;
+    final byRow = <int, _AttachRow>{};
+    for (var start = 0; start < messages.length; start += chunkSize) {
+      final chunk = messages.skip(start).take(chunkSize);
+      final local = chunk.map((m) => m.localId).whereType<String>().toList();
+      final server = chunk.map((m) => m.id).whereType<int>().toList();
+      final lookups = [
+        if (local.isNotEmpty)
+          'SELECT rowid_pk FROM attachments WHERE message_local_id IN '
+              '(${List.filled(local.length, '?').join(',')})',
+        if (server.isNotEmpty)
+          'SELECT rowid_pk FROM attachments WHERE message_server_id IN '
+              '(${List.filled(server.length, '?').join(',')})',
+      ];
+      if (lookups.isEmpty) continue;
+      // Separate key lookups let SQLite use both attachment indexes instead
+      // of scanning the chat. IN yields one row even if both keys match.
+      final rows = await _db.query(
+        'attachments',
+        where: 'chat_id = ? AND rowid_pk IN (${lookups.join(' UNION ALL ')})',
+        whereArgs: [chatId, ...local, ...server],
+        orderBy: 'rowid_pk ASC',
+      );
+      if (messages.length <= chunkSize) return rows;
+      for (final row in rows) {
+        byRow[row['rowid_pk'] as int] = row;
+      }
+    }
+    // Restore global insertion order before folding legacy duplicates.
+    final ids = byRow.keys.toList()..sort();
+    return [for (final id in ids) byRow[id]!];
   }
 
   Future<int> insertMessage(

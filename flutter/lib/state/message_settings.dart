@@ -1,10 +1,14 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 final sendOnEnterProvider = NotifierProvider<MessageSetting, bool>(
-  () => MessageSetting('maxim_send_on_enter_v1', defaultValue: false),
+  () => MessageSetting(
+    'maxim_send_on_enter_v1',
+    defaultValue: defaultTargetPlatform == TargetPlatform.windows,
+  ),
 );
 
 final showTypingProvider = NotifierProvider<MessageSetting, bool>(

@@ -120,6 +120,20 @@ void main() {
     },
   );
 
+  test('Keeping chat passwords does not keep drafts or login tokens', () async {
+    final storage = await _login();
+    final draft = await DesktopDraft.open(storage, _chat);
+    draft.text = 'temporary draft';
+    await draft.settled;
+    await storage.writeDarkPassword(_peer, 'remembered');
+    await storage.wipe(keepDarkPasswordsFor: 18);
+    expect(await storage.readToken(), isNull);
+    expect(await storage.readDarkPassword(_peer), 'remembered');
+    expect(_directory.listSync(recursive: true).whereType<File>(), isEmpty);
+    await storage.saveAccount(id: 18, kind: 'web', token: 'new-test');
+    expect((await DesktopDraft.open(storage, _chat)).text, isEmpty);
+  });
+
   test(
     'Enabling protection erases the draft and retires the old editor',
     () async {

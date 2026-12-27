@@ -52,7 +52,7 @@ part 'settings_windows_strings.dart';
 
 const _buildNumber = String.fromEnvironment(
   'MAXIM_BUILD_NUMBER',
-  defaultValue: '13071',
+  defaultValue: '13074',
 );
 
 Map<ThemeMode, String> get _themeLabels => {
@@ -363,35 +363,77 @@ class SettingsScreen extends ConsumerWidget {
   Future<void> _logout(BuildContext context, WidgetRef ref) async {
     final multiple =
         (ref.read(savedAccountsProvider).valueOrNull?.length ?? 0) > 1;
-    final confirmed = await showDialog<bool>(
+    final owner = ref.read(maxClientProvider).myProfileId;
+    var keep = false;
+    // null cancels the dialog. Both true and false mean confirmed sign-out.
+    final choice = await showDialog<bool>(
       context: context,
       builder:
-          (ctx) => AlertDialog(
-            title: Text(uiText("Выйти из аккаунта?")),
-            content: Text(
-              [
-                uiText(
-                  "Локальная история и контакты останутся на устройстве. Вы увидите их при следующем входе в этот аккаунт.",
+          (context) => StatefulBuilder(
+            builder:
+                (ctx, update) => AlertDialog(
+                  scrollable: true,
+                  title: Text(uiText("Выйти из аккаунта?")),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (owner != null && owner > 0)
+                        CheckboxListTile(
+                          key: const ValueKey('keepDarkPasswordsOnLogout'),
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          title: Text(
+                            uiText(
+                              "Оставить пароли Dark Message на этом устройстве",
+                            ),
+                          ),
+                          value: keep,
+                          onChanged:
+                              (value) => update(() => keep = value == true),
+                        ),
+                      Text(
+                        keep
+                            ? uiText(
+                              "После входа в этот же аккаунт запомненные пароли снова будут доступны. Это не резервная копия для переустановки.",
+                            )
+                            : uiText(
+                              "Сохранённые пароли чатов Dark Message этого аккаунта будут удалены. Для чтения переписки понадобится ввести их снова или перенести по QR-коду.",
+                            ),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        uiText(
+                          "Локальная история и контакты останутся на устройстве. Вы увидите их при следующем входе в этот аккаунт.",
+                        ),
+                      ),
+                      if (multiple)
+                        Text(
+                          uiText("Остальные профили останутся на устройстве."),
+                        ),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: Text(uiText("Отмена")),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.of(ctx).pop(keep),
+                      child: Text(uiText("Выйти")),
+                    ),
+                  ],
                 ),
-                if (multiple)
-                  uiText("Остальные профили останутся на устройстве."),
-              ].join('\n\n'),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: Text(uiText("Отмена")),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                child: Text(uiText("Выйти")),
-              ),
-            ],
           ),
     );
-    if (confirmed == true && context.mounted) {
-      await ref.read(sessionProvider.notifier).logout();
+    if (choice == null ||
+        !context.mounted ||
+        ref.read(maxClientProvider).myProfileId != owner) {
+      return;
     }
+    await ref
+        .read(sessionProvider.notifier)
+        .logout(keepDarkPasswordsFor: choice ? owner : null);
   }
 }
 

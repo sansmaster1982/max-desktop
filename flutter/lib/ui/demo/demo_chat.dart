@@ -4,6 +4,7 @@ import 'package:record/record.dart';
 import '../../data/max/models/message.dart';
 import '../../l10n/strings.dart';
 import '../widgets/date_divider.dart';
+import '../widgets/draft_editing.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/voice_recorder_panel.dart';
 import 'demo_attachment.dart';
@@ -44,7 +45,9 @@ class _DemoChatScreenState extends State<DemoChatScreen> {
   String? _query;
   bool _sending = false;
   bool _recording = false;
-  bool get _busy => _sending || _recording;
+  Future<void> _tail = Future.value();
+  int _sendingTexts = 0;
+  bool get _busy => _sending || _recording || _sendingTexts != 0;
 
   @override
   void dispose() {
@@ -63,18 +66,42 @@ class _DemoChatScreenState extends State<DemoChatScreen> {
 
   Future<void> _send() async {
     final text = _draft.text.trim();
-    if (text.isEmpty || _busy || (chat.protected && profile.locked)) return;
-    setState(() => _sending = true);
-    try {
-      await profile.send(chat, text, replyTo: _reply);
-      if (!mounted) return;
-      _draft.clear();
+    if (text.isEmpty ||
+        _sending ||
+        _recording ||
+        (chat.protected && profile.locked)) {
+      return;
+    }
+    final target = chat;
+    final account = profile;
+    final reply = _reply;
+    final protected = target.protected;
+    setState(() {
+      _sendingTexts++;
       _reply = null;
+      _draft.clear();
+    });
+    final next = _tail.then((_) async {
+      if (target.protected != protected || (protected && account.locked)) {
+        return;
+      }
+      await account.send(target, text, replyTo: reply);
+    });
+    _tail = next.catchError((Object _) {});
+    try {
+      await next;
+      if (!mounted) return;
       if (_scroll.hasClients) _scroll.jumpTo(0);
     } catch (_) {
+      if (!mounted) return;
+      if (_draft.text.isEmpty &&
+          target.protected == protected &&
+          !account.locked) {
+        _draft.text = text;
+      }
       _notice(uiText('Не удалось отправить сообщение.'));
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) setState(() => _sendingTexts--);
     }
   }
 
@@ -422,41 +449,54 @@ class _DemoChatScreenState extends State<DemoChatScreen> {
                         onPressed: _busy ? null : _attach,
                       ),
                     Expanded(
-                      child: TextField(
-                        key: const Key('demoComposer'),
-                        controller: _draft,
-                        focusNode: _focus,
-                        enabled: !locked,
-                        readOnly: _sending,
-                        obscureText: locked,
-                        maxLines:
-                            locked
-                                ? 1
-                                : widget.sendOnEnter
-                                ? lines
-                                : lines.clamp(2, 4),
-                        enableIMEPersonalizedLearning: false,
-                        enableSuggestions: false,
-                        enableInteractiveSelection: !chat.protected,
-                        autocorrect: false,
-                        textInputAction:
-                            widget.sendOnEnter
-                                ? TextInputAction.send
-                                : TextInputAction.newline,
-                        onSubmitted: widget.sendOnEnter ? (_) => _send() : null,
-                        decoration: InputDecoration(
-                          hintText:
-                              locked
-                                  ? uiText('Отправка заблокирована')
-                                  : chat.protected
-                                  ? uiText('Зашифрованное сообщение')
-                                  : uiText('Сообщение'),
-                          hintMaxLines: 1,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 9,
-                          ),
-                        ),
+                      child: DraftEditing(
+                        protected: chat.protected,
+                        builder:
+                            (onTap) => TextField(
+                              onTap: onTap,
+                              key: const Key('demoComposer'),
+                              controller: _draft,
+                              focusNode: _focus,
+                              enabled: !locked,
+                              readOnly: _sending,
+                              obscureText: locked,
+                              maxLines:
+                                  locked
+                                      ? 1
+                                      : widget.sendOnEnter
+                                      ? lines
+                                      : lines.clamp(2, 4),
+                              enableIMEPersonalizedLearning: false,
+                              enableSuggestions: false,
+                              contextMenuBuilder:
+                                  chat.protected
+                                      ? privateDraftToolbar
+                                      : draftToolbar,
+                              autocorrect: false,
+                              textInputAction:
+                                  widget.sendOnEnter
+                                      ? TextInputAction.send
+                                      : TextInputAction.newline,
+                              onEditingComplete:
+                                  widget.sendOnEnter
+                                      ? _draft.clearComposing
+                                      : null,
+                              onSubmitted:
+                                  widget.sendOnEnter ? (_) => _send() : null,
+                              decoration: InputDecoration(
+                                hintText:
+                                    locked
+                                        ? uiText('Отправка заблокирована')
+                                        : chat.protected
+                                        ? uiText('Зашифрованное сообщение')
+                                        : uiText('Сообщение'),
+                                hintMaxLines: 1,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 9,
+                                ),
+                              ),
+                            ),
                       ),
                     ),
                     const SizedBox(width: 6),

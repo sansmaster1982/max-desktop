@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -13,9 +14,20 @@ import 'package:maxim_messenger/state/chats_controller.dart';
 import 'package:maxim_messenger/state/connection_controller.dart';
 import 'package:maxim_messenger/state/message_settings.dart';
 import 'package:maxim_messenger/state/providers.dart';
+import 'package:maxim_messenger/state/session_controller.dart';
 import 'package:maxim_messenger/state/windows_alerts.dart';
 import 'package:maxim_messenger/ui/screens/settings_screen.dart';
 import 'package:maxim_messenger/ui/theme/app_theme.dart';
+
+class _Session extends SessionController {
+  final choices = <int?>[];
+  @override
+  SessionState build() => const SessionState(status: SessionStatus.signedIn);
+  @override
+  Future<void> logout({int? keepDarkPasswordsFor}) async {
+    choices.add(keepDarkPasswordsFor);
+  }
+}
 
 class _Client extends Fake implements MaxClient {
   @override
@@ -135,6 +147,7 @@ void main() {
     _Client client, {
     bool active = true,
     double width = 1000,
+    _Session? session,
   }) async {
     tester.view.physicalSize = Size(width, 690);
     tester.view.devicePixelRatio = 1;
@@ -144,6 +157,7 @@ void main() {
       ProviderScope(
         overrides: [
           maxClientProvider.overrideWithValue(client),
+          if (session != null) sessionProvider.overrideWith(() => session),
           appDatabaseProvider.overrideWith((_) async => _Database()),
           chatsListProvider.overrideWith(_Chats.new),
           connectionStateProvider.overrideWith(
@@ -178,6 +192,48 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets(
+    'Logout defaults to removal, cancel never persists the choice',
+    (tester) async {
+      final session = _Session();
+      await mount(
+        tester,
+        _Client(),
+        session: session,
+        width: defaultTargetPlatform == TargetPlatform.windows ? 1000 : 360,
+      );
+      final tile = find.byKey(const ValueKey('keepDarkPasswordsOnLogout'));
+      for (final result in <bool?>[null, false, true]) {
+        final entry = find.text('Выйти из аккаунта');
+        await tester.ensureVisible(entry);
+        await tester.pumpAndSettle();
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+        expect(tester.widget<CheckboxListTile>(tile).value, isFalse);
+        expect(find.textContaining('будут удалены'), findsOneWidget);
+        if (result != false) {
+          await tester.tap(tile);
+          await tester.pumpAndSettle();
+          expect(tester.widget<CheckboxListTile>(tile).value, isTrue);
+          expect(
+            find.textContaining('После входа в этот же аккаунт'),
+            findsOneWidget,
+          );
+        }
+        await tester.tap(find.text(result == null ? 'Отмена' : 'Выйти'));
+        await tester.pumpAndSettle();
+        if (result == null) expect(session.choices, isEmpty);
+      }
+      expect(session.choices, [null, 25]);
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+    }),
+  );
+
   testWidgets('Windows profile is verified and editable beside the menu', (
     tester,
   ) async {
@@ -203,6 +259,8 @@ void main() {
     await tester.tap(find.text('Выйти из аккаунта'));
     await tester.pumpAndSettle();
     expect(find.text('Выйти из аккаунта?'), findsOneWidget);
+    expect(find.textContaining('пароли чатов Dark Message'), findsOneWidget);
+    expect(find.textContaining('QR-коду'), findsOneWidget);
     await tester.tap(find.text('Отмена'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

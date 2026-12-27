@@ -12,6 +12,7 @@ import '../../data/local/secure_storage.dart' show DesktopDraft;
 import '../../data/max/models/upload_input.dart';
 import '../../state/dark_chat.dart';
 import 'attach_picker.dart';
+import 'draft_editing.dart';
 import 'voice_recorder_panel.dart';
 import 'windows_chat_attachments.dart';
 
@@ -21,6 +22,7 @@ class ChatInput extends StatefulWidget {
     required this.onSend,
     this.onAttach,
     this.onTypingChanged,
+    this.onProtectedDraftChanged,
     this.onVoiceStart,
     this.protected = false,
     this.sendOnEnter = false,
@@ -47,6 +49,9 @@ class ChatInput extends StatefulWidget {
   /// false когда поле опустошается.
   final void Function(bool active)? onTypingChanged;
 
+  /// Local only, with no contents. A send takes ownership of the preparation.
+  final ValueChanged<bool>? onProtectedDraftChanged;
+
   @override
   State<ChatInput> createState() => _ChatInputState();
 }
@@ -57,8 +62,11 @@ class _ChatInputState extends State<ChatInput> {
 
   final _ctrl = TextEditingController();
   bool _busy = false;
+  int _pendingTexts = 0;
+  final _unsent = <TextEditingValue>[];
   bool _typing = false;
   bool _hasText = false;
+  bool _clearingForSend = false;
   bool _recording = false;
   final _voiceGesture = ValueNotifier(VoiceGesture.handsFree);
   PointerDownEvent? _voiceDown;
@@ -78,6 +86,9 @@ class _ChatInputState extends State<ChatInput> {
   @override
   void dispose() {
     _ctrl.removeListener(_onTextChanged);
+    if (widget.protected && _hasText) {
+      widget.onProtectedDraftChanged?.call(false);
+    }
     _forgetPointer();
     _voiceGesture.dispose();
     _typingTimer?.cancel();
@@ -91,7 +102,12 @@ class _ChatInputState extends State<ChatInput> {
   void _onTextChanged() {
     if (!widget.protected) widget.desktopDraft?.text = _ctrl.text;
     final hasText = _ctrl.text.trim().isNotEmpty;
-    if (_hasText != hasText) setState(() => _hasText = hasText);
+    if (_hasText != hasText) {
+      setState(() => _hasText = hasText);
+      if (widget.protected && widget.enabled && !_clearingForSend) {
+        widget.onProtectedDraftChanged?.call(hasText);
+      }
+    }
     if (widget.protected || !widget.enabled || widget.onTypingChanged == null) {
       return;
     }
@@ -119,21 +135,44 @@ class _ChatInputState extends State<ChatInput> {
   }
 
   Future<void> _send() async {
-    final text = _ctrl.text.trim();
-    final draft = widget.protected ? null : widget.desktopDraft;
-    if (text.isEmpty || _busy || !widget.enabled) return;
-    setState(() => _busy = true);
+    final original = _ctrl.value.copyWith(composing: TextRange.empty);
+    final text = original.text.trim();
+    if (text.isEmpty || _busy || !widget.enabled || _recording) return;
+    final protected = widget.protected;
+    final draft = protected ? null : widget.desktopDraft;
+    // Snapshot on tap. The chat serializes delivery; a completed request
+    // must never clear the next draft, even when the text is identical.
+    setState(() => _pendingTexts++);
+    _clearingForSend = true;
     try {
-      _stopTyping();
+      _ctrl.clear();
+    } finally {
+      _clearingForSend = false;
+    }
+    try {
       await widget.onSend(text);
-      if (draft != null && draft.text.trim() == text) draft.text = '';
-      if (mounted && _ctrl.text.trim() == text) _ctrl.clear();
       if (draft != null) await draft.settled;
     } catch (e) {
+      if (!mounted || !widget.enabled || widget.protected != protected) return;
+      if (_ctrl.text.isEmpty) {
+        _ctrl.value = original;
+      } else {
+        _unsent.add(original);
+      }
       _error(e);
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _pendingTexts--);
     }
+  }
+
+  void _restoreUnsent() {
+    if (_unsent.isEmpty || !widget.enabled || _busy) return;
+    final value = _unsent.removeAt(0);
+    if (_ctrl.text.isNotEmpty) {
+      _unsent.add(_ctrl.value.copyWith(composing: TextRange.empty));
+    }
+    setState(() => _ctrl.value = value);
+    widget.focusNode?.requestFocus();
   }
 
   Future<void> _attach({
@@ -143,6 +182,7 @@ class _ChatInputState extends State<ChatInput> {
   }) async {
     final send = widget.onAttach;
     if (_busy ||
+        _pendingTexts > 0 ||
         _recording ||
         send == null ||
         !widget.enabled ||
@@ -207,6 +247,10 @@ class _ChatInputState extends State<ChatInput> {
           ),
     );
     if (!mounted || !widget.enabled || symbol == null) return;
+    _replaceSelection(symbol);
+  }
+
+  void _replaceSelection(String symbol) {
     final selection = _ctrl.selection;
     final start = selection.isValid ? selection.start : _ctrl.text.length;
     final end = selection.isValid ? selection.end : start;
@@ -219,6 +263,9 @@ class _ChatInputState extends State<ChatInput> {
   @override
   void didUpdateWidget(ChatInput oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.enabled || widget.protected != oldWidget.protected) {
+      _unsent.clear();
+    }
     if (widget.protected || !widget.enabled || widget.onTypingChanged == null) {
       _typingTimer?.cancel();
       _typingTimer = null;
@@ -316,7 +363,11 @@ class _ChatInputState extends State<ChatInput> {
 
   @override
   Widget build(BuildContext context) {
-    final voice = !_hasText && widget.onAttach != null && widget.enabled;
+    final voice =
+        !_hasText &&
+        _pendingTexts == 0 &&
+        widget.onAttach != null &&
+        widget.enabled;
     final scheme = Theme.of(context).colorScheme;
     final editor = Material(
       color: scheme.surface,
@@ -344,7 +395,11 @@ class _ChatInputState extends State<ChatInput> {
     if (defaultTargetPlatform != TargetPlatform.windows) return editor;
     return WindowsChatAttachments(
       enabled:
-          widget.enabled && !_busy && !_recording && widget.onAttach != null,
+          widget.enabled &&
+          !_busy &&
+          _pendingTexts == 0 &&
+          !_recording &&
+          widget.onAttach != null,
       protected: widget.protected,
       onFiles: (files) => _attach(dropped: files),
       onPhoto: (image) => _attach(confirmed: image),
@@ -355,14 +410,22 @@ class _ChatInputState extends State<ChatInput> {
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     final keyboard = HardwareKeyboard.instance;
     final windows = defaultTargetPlatform == TargetPlatform.windows;
-    if ((!widget.sendOnEnter && !(windows && keyboard.isControlPressed)) ||
-        (event.logicalKey != LogicalKeyboardKey.enter &&
+    if ((event.logicalKey != LogicalKeyboardKey.enter &&
             event.logicalKey != LogicalKeyboardKey.numpadEnter) ||
-        keyboard.isShiftPressed ||
         (keyboard.isControlPressed && !windows) ||
         keyboard.isMetaPressed ||
         keyboard.isAltPressed ||
         !_ctrl.value.composing.isCollapsed) {
+      return KeyEventResult.ignored;
+    }
+    if (keyboard.isShiftPressed) {
+      if (!windows || keyboard.isControlPressed) return KeyEventResult.ignored;
+      if (event is KeyDownEvent && widget.enabled && !_busy && !_recording) {
+        _replaceSelection('\n');
+      }
+      return KeyEventResult.handled;
+    }
+    if (!widget.sendOnEnter && !keyboard.isControlPressed) {
       return KeyEventResult.ignored;
     }
     if (event is KeyDownEvent) unawaited(_send());
@@ -370,11 +433,26 @@ class _ChatInputState extends State<ChatInput> {
   }
 
   Widget _composer(bool voice, ColorScheme scheme) {
-    final canAttach = widget.onAttach != null && !_busy && widget.enabled;
+    final canAttach =
+        widget.onAttach != null &&
+        !_busy &&
+        _pendingTexts == 0 &&
+        widget.enabled;
+    final waiting = _pendingTexts > 0 && !_hasText;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
-        if (widget.enabled)
+        if (widget.enabled && _unsent.isNotEmpty)
+          IconButton(
+            onPressed: _busy ? null : _restoreUnsent,
+            color: scheme.error,
+            icon: Badge.count(
+              count: _unsent.length,
+              child: const Icon(Icons.restore),
+            ),
+            tooltip: uiText("Вернуть неотправленный текст"),
+          )
+        else if (widget.enabled)
           IconButton(
             onPressed: _busy ? null : _emoji,
             color: scheme.onSurfaceVariant,
@@ -385,46 +463,55 @@ class _ChatInputState extends State<ChatInput> {
           child: Focus(
             canRequestFocus: false,
             onKeyEvent: _onKey,
-            child: TextField(
-              controller: _ctrl,
-              focusNode: widget.focusNode,
-              enabled: widget.enabled,
-              enableIMEPersonalizedLearning: !widget.protected,
-              enableSuggestions: !widget.protected,
-              autocorrect: !widget.protected,
-              enableInteractiveSelection: !widget.protected,
-              minLines: 1,
-              maxLines: 5,
-              style: TextStyle(
-                fontSize: 16,
-                height: 1.32,
-                color: scheme.onSurface,
-              ),
-              textInputAction:
-                  widget.sendOnEnter
-                      ? TextInputAction.send
-                      : TextInputAction.newline,
-              onEditingComplete:
-                  widget.sendOnEnter ? _ctrl.clearComposing : null,
-              onSubmitted: widget.sendOnEnter ? (_) => _send() : null,
-              decoration: InputDecoration(
-                filled: false,
-                contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                hintStyle: TextStyle(
-                  fontSize: 17,
-                  color: scheme.onSurfaceVariant,
-                ),
-                hintText:
-                    !widget.enabled
-                        ? uiText("Отправка заблокирована")
-                        : widget.protected
-                        ? uiText("Зашифрованное сообщение")
-                        : uiText("Сообщение"),
-                hintMaxLines: 1,
-              ),
+            child: DraftEditing(
+              protected: widget.protected,
+              builder:
+                  (onTap) => TextField(
+                    onTap: onTap,
+                    controller: _ctrl,
+                    focusNode: widget.focusNode,
+                    enabled: widget.enabled,
+                    enableIMEPersonalizedLearning: !widget.protected,
+                    enableSuggestions: !widget.protected,
+                    autocorrect: !widget.protected,
+                    contextMenuBuilder:
+                        widget.protected ? privateDraftToolbar : draftToolbar,
+                    minLines: 1,
+                    maxLines: 5,
+                    style: TextStyle(
+                      fontSize: 16,
+                      height: 1.32,
+                      color: scheme.onSurface,
+                    ),
+                    // On Windows the physical shortcut is handled above.
+                    // Keep unhandled keys (including IME confirmation) local.
+                    textInputAction:
+                        widget.sendOnEnter &&
+                                defaultTargetPlatform != TargetPlatform.windows
+                            ? TextInputAction.send
+                            : TextInputAction.newline,
+                    onEditingComplete:
+                        widget.sendOnEnter ? _ctrl.clearComposing : null,
+                    onSubmitted: widget.sendOnEnter ? (_) => _send() : null,
+                    decoration: InputDecoration(
+                      filled: false,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      hintStyle: TextStyle(
+                        fontSize: 17,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      hintText:
+                          !widget.enabled
+                              ? uiText("Отправка заблокирована")
+                              : widget.protected
+                              ? uiText("Зашифрованное сообщение")
+                              : uiText("Сообщение"),
+                      hintMaxLines: 1,
+                    ),
+                  ),
             ),
           ),
         ),
@@ -448,7 +535,7 @@ class _ChatInputState extends State<ChatInput> {
           onPointerDown: voice && !_busy ? _voice : null,
           child: FilledButton(
             onPressed:
-                _busy || !widget.enabled
+                _busy || waiting || !widget.enabled
                     ? null
                     : voice
                     ? () => _voice()
@@ -461,7 +548,7 @@ class _ChatInputState extends State<ChatInput> {
               backgroundColor: voice ? Colors.transparent : scheme.primary,
             ),
             child:
-                _busy && ModalRoute.isCurrentOf(context) == true
+                (_busy || waiting) && ModalRoute.isCurrentOf(context) == true
                     ? const SizedBox(
                       width: 16,
                       height: 16,

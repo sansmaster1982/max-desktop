@@ -102,8 +102,91 @@ class DarkChat extends ChangeNotifier {
   bool _failed = false;
   bool _changing = false;
   bool _sending = false;
+  bool _lockedWhileLoading = false;
   Object _revision = Object();
   Future<void> _reads = Future.value();
+  Future<void> _textTail = Future.value();
+  Completer<void>? _readingPaused;
+  // A small, unlocked viewport only. No files, keys or plaintext on disk.
+  final _recentText = <String, String>{};
+  Timer? _forgetText;
+  PreparedDarkText? _nextText;
+  Timer? _expireNextText;
+  bool _preparingText = false;
+
+  /// Trigger once when the user starts a nonempty protected draft. Neither
+  /// draft changes nor typing events are sent to the server.
+  Future<void> prepareText(Object revision) async {
+    if (!current(revision) ||
+        !unlocked ||
+        _changing ||
+        _readingPaused != null ||
+        _preparingText ||
+        _nextText != null) {
+      return;
+    }
+    _preparingText = true;
+    try {
+      final pending = DarkMessage.prepareText(_phrase!);
+      _nextText = pending;
+      _expireNextText = Timer(const Duration(seconds: 30), _discardNextText);
+      await pending.ready;
+      if (pending.discarded && identical(pending, _nextText)) {
+        _discardNextText();
+      }
+    } catch (_) {
+      // This is optional. Dispatch can still encrypt normally on demand.
+      _discardNextText();
+    } finally {
+      _preparingText = false;
+    }
+  }
+
+  void cancelPreparation(Object revision) {
+    if (current(revision)) _discardNextText();
+  }
+
+  PreparedDarkText? _takeNextText() {
+    _expireNextText?.cancel();
+    _expireNextText = null;
+    final value = _nextText;
+    _nextText = null;
+    return value;
+  }
+
+  void _discardNextText() => _takeNextText()?.dispose();
+
+  void pauseReading() {
+    _discardNextText();
+    if (!_disposed) _readingPaused ??= Completer<void>();
+  }
+
+  void resumeReading() {
+    _readingPaused?.complete();
+    _readingPaused = null;
+  }
+
+  void _forgetRecentText() {
+    _forgetText?.cancel();
+    _forgetText = null;
+    _recentText.clear();
+  }
+
+  void _keepText(String packet, String plain) {
+    if (packet.length > 8192 || plain.length > 4096) return;
+    _recentText.remove(packet);
+    if (_recentText.length >= 32) {
+      _recentText.remove(_recentText.keys.first);
+    }
+    _recentText[packet] = plain;
+    _forgetText ??= Timer(const Duration(minutes: 1), _forgetRecentText);
+  }
+
+  String? _cachedText(String packet) {
+    final cached = _recentText.remove(packet);
+    if (cached != null) _recentText[packet] = cached;
+    return cached;
+  }
 
   Object get revision => _revision;
   bool get available => !_disposed && !_failed && _key != null;
@@ -123,6 +206,7 @@ class DarkChat extends ChangeNotifier {
   String? get deliveryBinding => enabled && _sending ? _key : null;
   bool get unlocked => _phrase != null && available;
   bool get remembered => _remembered;
+  bool get needsRestore => _lockedWhileLoading || (_remembered && !unlocked);
   bool get canResume => available && !enabled && _paused;
   final _voiceDurations = <String, int>{};
   int? voiceDuration(String? name) => unlocked ? _voiceDurations[name] : null;
@@ -139,7 +223,14 @@ class DarkChat extends ChangeNotifier {
 
   void _refresh() {
     if (_disposed) return;
+    _discardNextText();
+    _forgetRecentText();
     _revision = Object();
+    // Release waiters from the old session even if the app stays hidden.
+    if (_readingPaused != null) {
+      _readingPaused!.complete();
+      _readingPaused = Completer<void>();
+    }
     notifyListeners();
   }
 
@@ -182,7 +273,7 @@ class DarkChat extends ChangeNotifier {
         }
         if (_disposed) return;
         if (valid) {
-          _phrase = saved;
+          if (!_lockedWhileLoading) _phrase = saved;
           _remembered = true;
         } else {
           // A stale password must still allow manual recovery.
@@ -195,6 +286,7 @@ class DarkChat extends ChangeNotifier {
       }
       _verifier = verifier;
       _key = key;
+      _lockedWhileLoading = false;
     } catch (_) {
       _failStorage();
       return;
@@ -218,6 +310,9 @@ class DarkChat extends ChangeNotifier {
   }
 
   void lockForBackground() {
+    // A delayed secure-storage read must not unlock a session after timeout.
+    // On resume, the controller will request a fresh validation instead.
+    if (!_disposed && !_failed && _key == null) _lockedWhileLoading = true;
     if (!unlocked && !_changing) return;
     _phrase = null;
     _refresh();
@@ -469,6 +564,28 @@ class DarkChat extends ChangeNotifier {
     }
   }
 
+  /// Preserve the order of quick presses across chat navigation. Capture the
+  /// original revision now, then re-check it in dispatch for every queued item.
+  /// Only the repository may persist a message (after protection is applied).
+  Future<void> queueText({
+    required Object revision,
+    required String text,
+    required bool ordinaryOnly,
+    required Future<void> Function(String) deliver,
+  }) {
+    final result = _textTail.then(
+      (_) => dispatch(
+        revision: revision,
+        text: text,
+        ordinaryOnly: ordinaryOnly,
+        deliver: (body, _) => deliver(body),
+      ),
+    );
+    // Each caller observes its own error. One failure cannot poison the queue.
+    _textTail = result.catchError((Object _) {});
+    return result;
+  }
+
   /// Always call the repository with the prepared values, including on
   /// offline sends. Check account and policy again *after* expensive work.
   Future<void> dispatch({
@@ -522,7 +639,16 @@ class DarkChat extends ChangeNotifier {
         }
         try {
           if (text.isNotEmpty) {
-            body = await DarkMessage.encryptText(text, phrase);
+            final prepared = _takeNextText();
+            if (prepared != null) await prepared.ready;
+            if (!current(revision)) {
+              prepared?.dispose();
+              throw _changed;
+            }
+            body =
+                prepared == null || prepared.discarded
+                    ? await DarkMessage.encryptText(text, phrase)
+                    : await prepared.seal(text);
           }
           files = [];
           for (final input in inputs) {
@@ -561,6 +687,9 @@ class DarkChat extends ChangeNotifier {
         files = [prepared];
       }
       await _check(revision);
+      // The local echo can be rendered as soon as delivery starts. Only
+      // reuse the exact packet we sealed in this unlocked session.
+      if (unlocked && text.isNotEmpty && body != text) _keepText(body, text);
       await deliver(body, files);
     } finally {
       _sending = false;
@@ -635,11 +764,35 @@ class DarkChat extends ChangeNotifier {
     Object revision,
     bool Function() visible,
   ) {
+    bool allowed() => current(revision) && unlocked && visible();
+    // A visible cache hit must not queue behind expensive new messages.
+    // Check the session again on delivery, including a synchronous lock.
+    if (_readingPaused == null && _recentText.containsKey(packet)) {
+      return Future.microtask(() {
+        if (!allowed()) return null;
+        if (_readingPaused == null) {
+          final cached = _cachedText(packet);
+          if (cached != null) return cached;
+        }
+        return reveal(packet, revision, visible);
+      });
+    }
     final result = _reads.then((_) async {
-      if (!current(revision) || !unlocked || !visible()) return null;
+      if (!allowed()) return null;
+      while (_readingPaused != null) {
+        await _readingPaused!.future;
+        if (!allowed()) return null;
+      }
+      // Check inside the serial queue so duplicate requests share one read.
+      final cached = _cachedText(packet);
+      if (cached != null) return cached;
       try {
         final plain = await DarkMessage.decryptText(packet, _phrase!);
-        if (current(revision) && visible()) return plain;
+        // A row can be rebuilt while reading. Its replacement can reuse the
+        // result, but the detached widget must not receive the plaintext.
+        if (!current(revision) || !unlocked) return null;
+        _keepText(packet, plain);
+        return visible() ? plain : null;
       } catch (_) {
         // Never render a codec exception, which could contain user data.
       }
@@ -669,8 +822,11 @@ class DarkChat extends ChangeNotifier {
 
   @override
   void dispose() {
+    _discardNextText();
+    _forgetRecentText();
     _voiceDurations.clear();
     _disposed = true;
+    resumeReading();
     _phrase = null;
     _remembered = false;
     super.dispose();

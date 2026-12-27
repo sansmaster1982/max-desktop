@@ -154,11 +154,11 @@ class AuthRepository {
     await client.close();
   }
 
-  Future<void> logout() async {
+  Future<void> logout({int? keepDarkPasswordsFor}) async {
     try {
       await resetLogin();
     } finally {
-      await storage.wipe();
+      await storage.wipe(keepDarkPasswordsFor: keepDarkPasswordsFor);
     }
   }
 

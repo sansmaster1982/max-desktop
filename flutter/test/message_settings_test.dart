@@ -70,6 +70,68 @@ void main() {
   );
 
   testWidgets(
+    'Windows restores an explicit Ctrl+Enter choice after restart',
+    (t) async {
+      final scope = ProviderContainer();
+      addTearDown(scope.dispose);
+      final settings = scope.read(sendOnEnterProvider.notifier);
+      await t.pump();
+      expect(scope.read(sendOnEnterProvider), isTrue);
+      expect(await settings.setEnabled(false), isTrue);
+      final restored = ProviderContainer();
+      addTearDown(restored.dispose);
+      restored.read(sendOnEnterProvider);
+      await t.pump();
+      expect(restored.read(sendOnEnterProvider), isFalse);
+      final sent = <String>[];
+      await t.pumpWidget(
+        input(
+          send: (text) async => sent.add(text),
+          enter: restored.read(sendOnEnterProvider),
+        ),
+      );
+      await t.enterText(find.byType(TextField), 'проверка');
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(sent, isEmpty);
+      await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await t.pump();
+      expect(sent, ['проверка']);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
+    'Windows Enter lets the IME finish composition without sending',
+    (t) async {
+      final sent = <String>[];
+      await t.pumpWidget(
+        input(
+          send: (text) async => sent.add(text),
+          enter: true,
+          protected: true,
+        ),
+      );
+      final field = find.byType(TextField);
+      await t.enterText(field, 'текст');
+      final ctrl = t.widget<TextField>(field).controller!;
+      ctrl.value = ctrl.value.copyWith(
+        composing: const TextRange(start: 0, end: 5),
+      );
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pump();
+      expect(sent, isEmpty);
+      expect(ctrl.text, 'текст');
+      ctrl.clearComposing();
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pump();
+      expect(sent, ['текст']);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
     'default Enter keeps multiline draft and send button still works',
     (t) async {
       final sent = <String>[];

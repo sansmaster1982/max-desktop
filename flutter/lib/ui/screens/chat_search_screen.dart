@@ -9,7 +9,14 @@ import '../../state/dark_chat.dart';
 import '../../state/providers.dart';
 import '../widgets/date_divider.dart';
 
-Key chatRowKey(MaxMessage m) => ValueKey((m.chatId, m.localId, m.id, m.timeMs));
+// Acknowledging a locally queued message adds a server ID. Keep the already
+// rendered bubble (including any unlocked text) mounted across that change.
+Key chatRowKey(MaxMessage m) => ValueKey((
+  m.chatId,
+  m.localId,
+  m.localId?.isNotEmpty == true ? null : m.id,
+  m.timeMs,
+));
 
 /// Возвращаем в чат только позицию, без поискового запроса и текста.
 typedef ChatSearchHit = ({Key row, int depth, Object revision});

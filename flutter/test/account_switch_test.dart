@@ -220,6 +220,50 @@ void main() {
   );
 
   test(
+    'Explicit retention is limited to one sign-out and one profile',
+    () async {
+      await pair();
+      const mine = 'maxim_dm_v1_145_peer_18';
+      const other = 'maxim_dm_v1_14_peer_18';
+      await store.writeDarkPassword(mine, 'saved');
+      await store.writeDarkPassword(other, 'other');
+      await launch();
+      await controller.logout(keepDarkPasswordsFor: 14);
+      expect(phone.closes, 0);
+      expect(await store.readMyUserId(), 145);
+      await expectLater(store.wipe(keepDarkPasswordsFor: 14), throwsStateError);
+      expect(await store.readMyUserId(), 145);
+      await controller.logout(keepDarkPasswordsFor: 145);
+      expect(scope.read(sessionProvider).status, SessionStatus.signedOut);
+      expect(await store.activeLogin(), isNull);
+      expect(await store.readToken(), isNull);
+      expect((await store.savedAccounts()).single.id, 14);
+      expect(await store.readDarkPassword(mine), 'saved');
+      expect(await store.readDarkPassword(other), 'other');
+      await launch();
+      expect(phone.restores, 0);
+      await controller.loginWithToken('two');
+      expect(phone.myProfileId, 145);
+      expect(await store.readDarkPassword(mine), 'saved');
+      await controller.logout();
+      expect(await store.readDarkPassword(mine), isNull);
+      expect(await store.readDarkPassword(other), 'other');
+    },
+  );
+
+  test('A revoked session does not opt in to password retention', () async {
+    await pair();
+    const mine = 'maxim_dm_v1_145_peer_18';
+    await store.writeDarkPassword(mine, 'saved');
+    await launch();
+    phone.revoked!();
+    await Future<void>.delayed(Duration.zero);
+    expect(scope.read(sessionProvider).status, SessionStatus.signedOut);
+    expect(await store.readDarkPassword(mine), isNull);
+    expect(await store.readToken(), isNull);
+  });
+
+  test(
     'Network failure allows returning to the other account and retry',
     () async {
       await pair();

@@ -289,9 +289,15 @@ class SecureStorage {
   /// wipe() при logout НЕ входит.
   Future<void> deleteDeviceId() => _delete(AppMeta.deviceIdKey);
 
-  Future<void> wipe() => _change(() async {
+  /// Keeping remembered chat passwords is a one-time choice at sign-out.
+  /// It never keeps a login token, a draft or a password held only in memory.
+  Future<void> wipe({int? keepDarkPasswordsFor}) => _change(() async {
     final book = await _book();
     final owner = book == null ? await readMyUserId() : book.active;
+    if (keepDarkPasswordsFor != null &&
+        (owner != keepDarkPasswordsFor || keepDarkPasswordsFor <= 0)) {
+      throw StateError('Account changed during sign-out');
+    }
     if (book != null && owner != null) {
       // An empty list is intentional. Even after an interrupted migration
       // we must never fall back to a legacy session that has been logged out.
@@ -301,9 +307,11 @@ class SecureStorage {
     if (owner == null || owner <= 0) return;
     // Keep the verifiers: signing out must never turn off chat encryption.
     final entries = await _backend.readAll(iOptions: _passwordOptions);
-    for (final key in entries.keys.toList()) {
-      if (key.startsWith('${_passwordPrefix}maxim_dm_v1_${owner}_')) {
-        await _delete(key);
+    if (keepDarkPasswordsFor == null) {
+      for (final key in entries.keys.toList()) {
+        if (key.startsWith('${_passwordPrefix}maxim_dm_v1_${owner}_')) {
+          await _delete(key);
+        }
       }
     }
     if (entries.containsKey('${DesktopDraft._prefix}$owner')) {

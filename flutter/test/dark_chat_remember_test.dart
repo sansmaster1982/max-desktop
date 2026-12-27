@@ -235,6 +235,45 @@ void main() {
     timeout: timeout,
   );
 
+  test(
+    'Opt-in restores only remembered active and paused chats on fresh login',
+    () async {
+      const pausedKey = 'maxim_dm_v1_42_peer_78';
+      const manualKey = 'maxim_dm_v1_42_peer_79';
+      await secrets.saveAccount(id: 42, kind: 'web', token: 'first');
+      final active = await open();
+      await active.configure(active.revision, phrase, remember: true);
+      final paused = await open(pausedKey);
+      await paused.configure(paused.revision, phrase, remember: true);
+      await paused.configure(paused.revision, null, remember: true);
+      final manual = await open(manualKey);
+      await manual.configure(manual.revision, phrase);
+      final packet = await DarkMessage.encryptText('до выхода', phrase);
+      await secrets.wipe(keepDarkPasswordsFor: 42);
+      expect(await secrets.readToken(), isNull);
+      await secrets.saveAccount(id: 43, kind: 'web', token: 'another');
+      final other = await open('maxim_dm_v1_43_peer_77');
+      expect(other.unlocked, isFalse);
+      expect(other.remembered, isFalse);
+      await secrets.wipe();
+      await secrets.saveAccount(id: 42, kind: 'web', token: 'again');
+      final restored = await open();
+      expect(restored.unlocked, isTrue);
+      expect(
+        await restored.reveal(packet, restored.revision, () => true),
+        'до выхода',
+      );
+      final resumed = await open(pausedKey);
+      expect(resumed.enabled, isFalse);
+      expect(resumed.canResume, isTrue);
+      await resumed.resumeEncryption(resumed.revision);
+      expect(resumed.unlocked, isTrue);
+      expect((await open(manualKey)).unlocked, isFalse);
+      expect(await secrets.readDarkPassword(manualKey), isNull);
+    },
+    timeout: timeout,
+  );
+
   test('Logout removes a paused password', () async {
     await secrets.writeMyUserId(42);
     final chat = await open();

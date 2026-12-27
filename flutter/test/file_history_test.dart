@@ -82,6 +82,44 @@ void main() {
     await db.close();
   });
 
+  test('history only reads attachments for the requested window', () async {
+    await db.raw.execute('''
+      WITH RECURSIVE seq(n) AS (
+        VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 1100
+      )
+      INSERT INTO messages(id, local_id, chat_id, text, time_ms, direction)
+        SELECT n, 'm'||n, 15, '', n, 'incoming' FROM seq
+    ''');
+    // A malformed attachment outside the window must never reach Dart.
+    await db.raw.insert('attachments', {
+      'chat_id': 15,
+      'message_local_id': 'm1',
+      'message_server_id': 'invalid',
+      'type': 'FILE',
+      'created_at': 0,
+    });
+    await db.raw.execute('''
+      INSERT INTO attachments(
+        message_local_id, message_server_id, chat_id, type, file_id, created_at
+      ) VALUES
+        ('m1100', NULL, 15, 'FILE', 7, 0),
+        (NULL, 1100, 15, 'FILE', 8, 0),
+        ('m1100', 1100, 15, 'FILE', 9, 0),
+        ('m1100', 1100, 16, 'FILE', 10, 0),
+        (NULL, 101, 15, 'FILE', 11, 0),
+        ('m600', NULL, 15, 'FILE', 12, 0)
+    ''');
+    final latest = await db.messages(15, limit: 1);
+    expect(latest.single.attaches.map((a) => a.fileId), [7, 8, 9]);
+
+    // Both keys are present on 1000 messages, exceeding 999 bind variables.
+    final history = await db.messages(15, limit: 1000);
+    expect(history.first.id, 101);
+    expect(history.last.id, 1100);
+    final ids = history.expand((m) => m.attaches).map((a) => a.fileId);
+    expect(ids, [11, 12, 7, 8, 9]);
+  });
+
   test(
     'three history refreshes do not append FILE rows or merge separate sends',
     () async {

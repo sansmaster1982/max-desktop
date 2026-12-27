@@ -566,10 +566,21 @@ class SessionController extends Notifier<SessionState> {
     }
   }
 
-  Future<void> logout() => _logout(expired: false);
+  Future<void> logout({int? keepDarkPasswordsFor}) =>
+      _logout(expired: false, keepDarkPasswordsFor: keepDarkPasswordsFor);
 
-  Future<void> _logout({required bool expired}) async {
+  Future<void> _logout({
+    required bool expired,
+    int? keepDarkPasswordsFor,
+  }) async {
     if (_closing || _disposed) return;
+    if (keepDarkPasswordsFor != null &&
+        (expired ||
+            state.status != SessionStatus.signedIn ||
+            keepDarkPasswordsFor <= 0 ||
+            _repo.client.myProfileId != keepDarkPasswordsFor)) {
+      return;
+    }
     _closing = true;
     String? error = expired ? uiText("Сессия истекла. Войдите снова.") : null;
     try {
@@ -578,7 +589,7 @@ class SessionController extends Notifier<SessionState> {
       _qr = null;
       await attempt?.cancel();
       if (pending != null) await pending.future;
-      await _repo.logout();
+      await _repo.logout(keepDarkPasswordsFor: keepDarkPasswordsFor);
     } catch (_) {
       error = uiText(
         "Не удалось удалить данные входа. После перезапуска сессия может восстановиться.",

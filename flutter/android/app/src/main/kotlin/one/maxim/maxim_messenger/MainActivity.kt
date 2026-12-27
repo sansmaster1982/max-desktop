@@ -21,6 +21,8 @@ class MainActivity : FlutterActivity() {
     private var officialApp: MethodChannel? = null
     private var phonebook: MethodChannel? = null
     private var darkQrShare: MethodChannel? = null
+    private var chatTextKey: MethodChannel? = null
+    private var outgoingTextKey: MethodChannel? = null
     private var linkEvents: LinkEvents? = null
     private val alerts = LocalAlerts()
 
@@ -29,6 +31,41 @@ class MainActivity : FlutterActivity() {
         linkEvents = LinkEvents(this, flutterEngine.dartExecutor.binaryMessenger)
         alerts.attach(this, flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            fun keyChannel(name: String) = MethodChannel(
+                messenger, name, StandardMethodCodec.INSTANCE,
+                messenger.makeBackgroundTaskQueue()
+            ).also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    if (call.method != "deriveV1") {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
+                    val password = call.argument<ByteArray>("password")
+                    val salt = call.argument<ByteArray>("salt")
+                    if (password == null || salt == null) {
+                        password?.fill(0)
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    val key = try {
+                        ChatTextKey.derive(password, salt)
+                    } catch (_: Exception) {
+                        // Dart handles unsupported providers. Never log input.
+                        null
+                    }
+                    try {
+                        result.success(key)
+                    } finally {
+                        key?.fill(0)
+                    }
+                }
+            }
+            // Keep one serial queue per direction. Reading history must not
+            // hold up a new message, even when many rows are visible.
+            chatTextKey = keyChannel("maxim/chat_text_key")
+            outgoingTextKey = keyChannel("maxim/outgoing_text_key")
+        }
         attachmentExport = AttachmentExport(this, messenger)
         attachmentActions = MethodChannel(
             messenger, "maxim/attachment_actions", StandardMethodCodec.INSTANCE,
@@ -169,6 +206,10 @@ class MainActivity : FlutterActivity() {
         officialApp = null
         darkQrShare?.setMethodCallHandler(null)
         darkQrShare = null
+        chatTextKey?.setMethodCallHandler(null)
+        chatTextKey = null
+        outgoingTextKey?.setMethodCallHandler(null)
+        outgoingTextKey = null
         phonebook?.setMethodCallHandler(null)
         phonebook = null
         alerts.detach()

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -72,6 +74,28 @@ class _Messages extends Fake implements MessagesRepository {
   @override
   final _Db db;
   int syncs = 0;
+  final sent = <(String, int?)>[];
+  final finishFirst = Completer<void>();
+  @override
+  Future<void> sendTyping(int chatId, {bool active = true}) async {}
+
+  @override
+  Future<MaxMessage> sendText(
+    int chatId,
+    String text, {
+    String? darkBinding,
+    int? replyToId,
+    String? replyToPreview,
+  }) async {
+    sent.add((text, replyToId));
+    if (sent.length == 1) await finishFirst.future;
+    return MaxMessage(
+      chatId: chatId,
+      text: text,
+      timeMs: 2000,
+      direction: MessageDirection.outgoing,
+    );
+  }
 
   @override
   Stream<int> get changedChats => const Stream.empty();
@@ -127,6 +151,37 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'Slow first reply consumes its quote once and queues second text separately',
+    (tester) async {
+      await open(tester, AppTheme.light());
+      await tester.drag(find.text('Реплика 249'), const Offset(-125, 0));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Отменить ответ'), findsOneWidget);
+      final field = find.byType(TextField);
+      for (final message in ['один', 'два']) {
+        await tester.enterText(field, message);
+        await tester.pump();
+        await tester.tap(find.byIcon(Icons.send));
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        await tester.pump();
+      }
+      expect(find.byTooltip('Отменить ответ'), findsNothing);
+      expect(messages.sent, [('один', 250)]);
+      await tester.enterText(field, 'три');
+      messages.finishFirst.complete();
+      await tester.pumpAndSettle();
+      expect(messages.sent, [('один', 250), ('два', null)]);
+      expect(tester.widget<TextField>(field).controller!.text, 'три');
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.windows,
+    }),
+  );
 
   testWidgets(
     'Swipe quotes only a regular message, without removing the original',
