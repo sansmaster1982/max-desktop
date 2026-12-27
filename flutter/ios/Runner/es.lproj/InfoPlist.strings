@@ -1,3 +1,4 @@
+"NSFaceIDUsageDescription" = "Usa Face ID para desbloquear MAXIM y volver a activar el cifrado de Dark Message.";
 "NSPhotoLibraryUsageDescription" = "El acceso a tus fotos te permite enviar imágenes en los chats.";
 "NSCameraUsageDescription" = "La cámara permite confirmar el inicio de sesión en otro dispositivo mediante un código QR, intercambiar la contraseña de Dark Message, hacer videollamadas y tomar fotos y grabar vídeos para los chats.";
 "NSMicrophoneUsageDescription" = "El micrófono se usa para las llamadas, los mensajes de voz y la grabación de sonido en los vídeos para los chats.";

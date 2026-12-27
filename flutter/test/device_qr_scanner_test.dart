@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maxim_messenger/data/max/max_client.dart';
+import 'package:maxim_messenger/ui/widgets/dark_qr_exchange.dart';
 import 'package:maxim_messenger/ui/widgets/device_qr_scanner.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
@@ -56,7 +57,12 @@ void main() {
   late _Camera camera;
   late List<DeviceQrCode?> results;
 
-  Future<void> open(WidgetTester t, {Size size = const Size(320, 568)}) async {
+  Future<void> open(
+    WidgetTester t, {
+    Size size = const Size(320, 568),
+    ValueNotifier<bool>? visible,
+    Widget scanner = const DeviceQrScanner(),
+  }) async {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final real = MobileScannerPlatform.instance;
     results = [];
@@ -73,14 +79,61 @@ void main() {
     await t.pumpWidget(
       MaterialApp(
         theme: ThemeData.dark(),
+        builder:
+            visible == null
+                ? null
+                : (_, child) => ValueListenableBuilder(
+                  valueListenable: visible,
+                  builder:
+                      (_, show, _) => Offstage(
+                        offstage: !show,
+                        child: TickerMode(enabled: show, child: child!),
+                      ),
+                ),
         home: const Scaffold(body: Text('Devices')),
       ),
     );
-    Navigator.of(t.element(find.text('Devices')))
-        .push<DeviceQrCode>(
-          MaterialPageRoute(builder: (_) => const DeviceQrScanner()),
-        )
+    Navigator.of(t.element(find.text('Devices', skipOffstage: false)))
+        .push<DeviceQrCode>(MaterialPageRoute(builder: (_) => scanner))
         .then(results.add);
+  }
+
+  for (final screen in [const DeviceQrScanner(), const DarkQrScanner()]) {
+    testWidgets('${screen.runtimeType} stays off until the app is visible', (
+      t,
+    ) async {
+      final visible = ValueNotifier(false);
+      addTearDown(visible.dispose);
+      await open(t, visible: visible, scanner: screen);
+      await t.pumpAndSettle();
+      expect(camera.starts, 0);
+      visible.value = true;
+      await t.pumpAndSettle();
+      expect(camera.starts, 1);
+      final detect =
+          t.widget<MobileScanner>(find.byType(MobileScanner)).onDetect!;
+      // Mobile platforms may not render a single frame until after resume.
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      visible.value = false;
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(camera.stops, 1);
+      expect(camera.starts, 1);
+      detect(BarcodeCapture(barcodes: [_qr(_link)]));
+      await t.pumpAndSettle();
+      expect(results, isEmpty);
+      visible.value = true;
+      await t.pumpAndSettle();
+      expect(camera.starts, 2);
+      expect(find.text('Preview'), findsOneWidget);
+      expect(find.text('Нужен QR-код пароля из Dark Message.'), findsNothing);
+      await t.pumpWidget(const SizedBox.shrink());
+      await t.pump();
+      expect(camera.stops, 2);
+      expect(t.takeException(), isNull);
+    });
   }
 
   testWidgets(

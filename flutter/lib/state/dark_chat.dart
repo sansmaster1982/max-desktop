@@ -56,6 +56,12 @@ class DarkChatError implements Exception {
   String toString() => message;
 }
 
+/// A declined system prompt does not mean the saved password is damaged.
+class DarkResumeCancelled extends DarkChatError {
+  DarkResumeCancelled([String? message])
+    : super(message ?? uiText("Не подтверждено"));
+}
+
 DarkChatError get _changed =>
     DarkChatError(uiText("Настройки чата изменились. Повторите действие."));
 DarkChatError get _blocked =>
@@ -69,6 +75,9 @@ DarkChatError get _storageError => DarkChatError(
 class DarkChat extends ChangeNotifier {
   DarkChat({
     required Future<String> Function() binding,
+    Future<bool> Function(String)? authorizeResume,
+    Future<bool> Function(String)? authorizePreview,
+    Future<String> Function(String)? resolveProtectionBinding,
     Future<void> Function(String)? holdUnprotected,
     SecureStorage? desktopStorage,
     FlutterSecureStorage storage = const FlutterSecureStorage(
@@ -77,6 +86,9 @@ class DarkChat extends ChangeNotifier {
     ),
     Future<Directory> Function() cache = getTemporaryDirectory,
   }) : _binding = binding,
+       _authorizeResume = authorizeResume,
+       _authorizePreview = authorizePreview,
+       _resolveProtectionBinding = resolveProtectionBinding,
        _holdUnprotected = holdUnprotected,
        _desktopStorage = desktopStorage,
        _storage = storage,
@@ -86,6 +98,9 @@ class DarkChat extends ChangeNotifier {
   }
 
   final Future<String> Function() _binding;
+  final Future<bool> Function(String)? _authorizeResume;
+  final Future<bool> Function(String)? _authorizePreview;
+  final Future<String> Function(String)? _resolveProtectionBinding;
   final Future<void> Function(String)? _holdUnprotected;
   final SecureStorage? _desktopStorage;
   DesktopDraft? _draft;
@@ -94,6 +109,7 @@ class DarkChat extends ChangeNotifier {
   final Future<Directory> Function() _cache;
   late final Future<void> ready;
   String? _key;
+  String? _protectionBinding;
   String? _verifier;
   String? _phrase;
   bool _remembered = false;
@@ -101,6 +117,9 @@ class DarkChat extends ChangeNotifier {
   bool _disposed = false;
   bool _failed = false;
   bool _changing = false;
+  bool _previewing = false;
+  bool _previewPromptActive = false;
+  int _approvalEpoch = 0;
   bool _sending = false;
   bool _lockedWhileLoading = false;
   Object _revision = Object();
@@ -192,6 +211,7 @@ class DarkChat extends ChangeNotifier {
   bool get available => !_disposed && !_failed && _key != null;
   bool get failed => _failed;
   bool get enabled => _verifier != null;
+  String? get protectionBinding => available ? _protectionBinding : null;
 
   DesktopDraft? get desktopDraft => available && !enabled ? _draft : null;
 
@@ -208,6 +228,7 @@ class DarkChat extends ChangeNotifier {
   bool get remembered => _remembered;
   bool get needsRestore => _lockedWhileLoading || (_remembered && !unlocked);
   bool get canResume => available && !enabled && _paused;
+  bool get previewPromptActive => _previewPromptActive;
   final _voiceDurations = <String, int>{};
   int? voiceDuration(String? name) => unlocked ? _voiceDurations[name] : null;
   bool get writable => available && (!enabled || unlocked);
@@ -257,6 +278,9 @@ class DarkChat extends ChangeNotifier {
   Future<void> _load() async {
     try {
       final key = await _binding();
+      if (_authorizeResume != null || _authorizePreview != null) {
+        _protectionBinding = await _resolveProtectionBinding?.call(key) ?? key;
+      }
       final verifier = await _storage.read(key: key);
       if (verifier != null && !isDarkText(verifier)) throw _storageError;
       final saved = await _secrets.readDarkPassword(key);
@@ -281,7 +305,7 @@ class DarkChat extends ChangeNotifier {
         }
       }
       if (verifier == null) {
-        _paused = await _secrets.readDarkPassword('${key}_paused') != null;
+        _paused = await _secrets.hasDarkPassword('${key}_paused');
         _draft = await _openDraft(key);
       }
       _verifier = verifier;
@@ -313,6 +337,7 @@ class DarkChat extends ChangeNotifier {
     // A delayed secure-storage read must not unlock a session after timeout.
     // On resume, the controller will request a fresh validation instead.
     if (!_disposed && !_failed && _key == null) _lockedWhileLoading = true;
+    if (_previewing) cancelPendingApproval();
     if (!unlocked && !_changing) return;
     _phrase = null;
     _refresh();
@@ -336,7 +361,7 @@ class DarkChat extends ChangeNotifier {
   }
 
   // Paused passwords use the same per-account secure namespace (including
-  // logout cleanup), but cannot authorize reads, sends or background retries.
+  // logout cleanup). They never unlock the thread, sends or background retries.
   Future<void> _savePassword(
     Object revision,
     String? password, {
@@ -370,11 +395,135 @@ class DarkChat extends ChangeNotifier {
     }
   }
 
+  /// A desktop chat can stay alive after another chat replaces its toolbar.
+  /// A pending system prompt belongs only to the initiating screen.
+  void cancelPendingApproval() => _approvalEpoch++;
+
+  Future<String?> previewSavedText(
+    String packet,
+    Object revision,
+    bool Function() active,
+  ) => _previewSaved(
+    revision,
+    active,
+    (phrase) => DarkMessage.decryptText(packet, phrase),
+  );
+
+  Future<({String name, Uint8List data})?> previewSavedFile(
+    String path,
+    Object revision,
+    bool Function() active,
+  ) => _previewSaved(
+    revision,
+    active,
+    (phrase) => openFile(path, revision, password: phrase),
+    discard: (file) => file.data.fillRange(0, file.data.length, 0),
+  );
+
+  /// One prompt, one item. Keep the secret out of chat state and the text
+  /// cache. A failed preview leaves the manual password route unchanged.
+  Future<T?> _previewSaved<T extends Object>(
+    Object revision,
+    bool Function() active,
+    Future<T> Function(String) read, {
+    void Function(T)? discard,
+  }) async {
+    final authorize = _authorizePreview;
+    final key = _key;
+    final binding = protectionBinding;
+    if (authorize == null || key == null || binding == null || _previewing) {
+      return null;
+    }
+    final epoch = _approvalEpoch;
+    final slot = '${key}_paused';
+    bool valid() =>
+        current(revision) &&
+        canResume &&
+        !_changing &&
+        _readingPaused == null &&
+        _approvalEpoch == epoch &&
+        _key == key &&
+        protectionBinding == binding &&
+        active();
+    Future<bool> sameChat() async =>
+        valid() &&
+        await _binding() == key &&
+        !await _secrets.darkRequired(key) &&
+        valid();
+
+    _previewing = true;
+    T? pending;
+    try {
+      if (!await sameChat() ||
+          !await _secrets.hasDarkPassword(slot) ||
+          !valid()) {
+        return null;
+      }
+      _previewPromptActive = true;
+      try {
+        if (!await authorize(binding)) return null;
+      } finally {
+        _previewPromptActive = false;
+      }
+      if (!await sameChat()) return null;
+      final saved = await _secrets.readDarkPassword(slot);
+      if (saved == null || !valid()) return null;
+      final record = jsonDecode(saved) as Map;
+      final phrase = record['phrase'] as String;
+      final verifier = record['verifier'] as String;
+      if (record['key'] != key ||
+          !isDarkText(verifier) ||
+          !await _matches(key, verifier, phrase) ||
+          !valid()) {
+        return null;
+      }
+      pending = await read(phrase);
+      if (!await sameChat() ||
+          await _secrets.readDarkPassword(slot) != saved ||
+          !valid()) {
+        return null;
+      }
+      final result = pending;
+      pending = null;
+      return result;
+    } catch (_) {
+      return null;
+    } finally {
+      _previewing = false;
+      if (pending != null) discard?.call(pending);
+    }
+  }
+
+  /// Run under _changing, before reading, replacing or deleting a paused
+  /// credential. The account or chat may change while the system UI is open.
+  Future<void> _checkResume(
+    Object revision, {
+    bool offerPassword = false,
+  }) async {
+    final epoch = _approvalEpoch;
+    await _check(revision);
+    final authorize = _authorizeResume;
+    if (authorize == null) return;
+    final binding = protectionBinding;
+    if (binding == null || !current(revision)) throw _changed;
+    if (epoch != _approvalEpoch) throw _changed;
+    final bool approved;
+    try {
+      approved = await authorize(binding);
+    } on DarkChatError catch (error) {
+      if (!offerPassword) rethrow;
+      throw DarkResumeCancelled(error.message);
+    }
+    await _check(revision);
+    if (epoch != _approvalEpoch || binding != protectionBinding) throw _changed;
+    if (!approved) throw DarkResumeCancelled();
+  }
+
   Future<void> forgetPaused(Object revision) async {
     if (!canResume || busy) throw _blocked;
     _changing = true;
     try {
-      await _check(revision);
+      await _checkResume(revision);
       await _savePassword(revision, null, paused: true);
     } finally {
       _changing = false;
@@ -382,23 +531,46 @@ class DarkChat extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> resumeEncryption(Object revision) async {
+  Future<void> resumeEncryption(Object revision) => _resume(revision);
+
+  /// Only the actual password of the paused chat is an alternative to the
+  /// device prompt. It cannot change the password or remove any protection.
+  Future<void> resumeWithPassword(Object revision, String password) =>
+      _resume(revision, password: password);
+
+  Future<void> _resume(Object revision, {String? password}) async {
     if (!canResume || busy) throw _blocked;
+    if (password != null &&
+        (password.trim().isEmpty || utf8.encode(password).length > 131072)) {
+      throw DarkChatError(uiText("Проверьте пароль."));
+    }
+    final epoch = _approvalEpoch;
     _changing = true;
     final String phrase;
     final String verifier;
     try {
-      await _check(revision);
+      if (password == null) {
+        await _checkResume(revision, offerPassword: true);
+      } else {
+        await _check(revision);
+      }
+      if (!current(revision) || epoch != _approvalEpoch) throw _changed;
       final key = _key!;
       final saved = await _secrets.readDarkPassword('${key}_paused');
       if (saved == null || !current(revision)) throw _changed;
       final record = jsonDecode(saved) as Map;
-      phrase = record['phrase'] as String;
+      phrase = password ?? record['phrase'] as String;
       verifier = record['verifier'] as String;
       if (record['key'] != key ||
           !isDarkText(verifier) ||
-          !await _matches(key, verifier, phrase) ||
-          await _secrets.readDarkPassword('${key}_paused') != saved ||
+          !await _matches(key, verifier, phrase)) {
+        if (password == null) throw _changed;
+        throw DarkChatError(
+          uiText("Неверный пароль или повреждены настройки."),
+        );
+      }
+      if (await _secrets.readDarkPassword('${key}_paused') != saved ||
+          epoch != _approvalEpoch ||
           !current(revision) ||
           !_paused) {
         throw _changed;
@@ -464,7 +636,13 @@ class DarkChat extends ChangeNotifier {
     }
     _changing = true;
     try {
-      await _check(revision);
+      // The saved-password path already verified this same revision. Manual
+      // entry, generation and QR import must respect the same policy.
+      if (!enabled && restored == null) {
+        await _checkResume(revision);
+      } else {
+        await _check(revision);
+      }
       final key = _key!;
       final unlocking = enabled && !unlocked;
       var verifier = _verifier;
@@ -523,7 +701,10 @@ class DarkChat extends ChangeNotifier {
           if (verifier == null) {
             final resolved = await _binding();
             if (resolved != key) {
-              if (await _secrets.darkRequired(resolved) || !current(revision)) {
+              if ((_protectionBinding != null &&
+                      resolved != _protectionBinding) ||
+                  await _secrets.darkRequired(resolved) ||
+                  !current(revision)) {
                 throw _storageError;
               }
               _key = resolved;
@@ -816,7 +997,10 @@ class DarkChat extends ChangeNotifier {
       payload,
       password ?? _phrase!,
     );
-    if (!current(revision)) throw _changed;
+    if (!current(revision)) {
+      document.data.fillRange(0, document.data.length, 0);
+      throw _changed;
+    }
     return document;
   }
 

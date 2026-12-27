@@ -121,7 +121,7 @@ void main() {
         _pin,
         name,
         phrase,
-      ], workingDirectory: Platform.environment['DARK_CHAT_QR_DESKTOP_DIR']);
+      ], workingDirectory: '../maxim-darkm-dev');
       expect(result.exitCode, 0, reason: result.stderr.toString());
     }
   });

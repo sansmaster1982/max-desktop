@@ -177,6 +177,27 @@ class MessageBubble extends StatelessWidget {
                           metaColor: metaColor,
                           footer: footer,
                         )
+                      else if (packet && dark?.writable == true)
+                        Semantics(
+                          label: uiText("Открыть сообщение"),
+                          button: true,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap:
+                                () => showDarkReader(
+                                  context,
+                                  dark: dark!,
+                                  packet: message.text,
+                                ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Text(
+                                '🔒 Dark Message',
+                                style: TextStyle(color: fg),
+                              ),
+                            ),
+                          ),
+                        )
                       else if (packet)
                         Text('🔒 Dark Message', style: TextStyle(color: fg))
                       else ...[

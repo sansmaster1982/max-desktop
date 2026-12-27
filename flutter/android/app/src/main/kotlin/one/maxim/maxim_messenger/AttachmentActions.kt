@@ -7,7 +7,7 @@ import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -15,7 +15,7 @@ import java.io.FileInputStream
 
 /** Runs on a serial Flutter background queue. */
 internal object AttachmentActions {
-    fun handle(owner: FlutterActivity, call: MethodCall, reply: MethodChannel.Result) {
+    fun handle(owner: FlutterFragmentActivity, call: MethodCall, reply: MethodChannel.Result) {
         val app = owner.applicationContext
         try {
             val args = call.arguments as Map<*, *>

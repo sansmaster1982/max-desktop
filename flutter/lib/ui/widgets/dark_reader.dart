@@ -115,6 +115,7 @@ class _DarkAttachmentState extends ConsumerState<DarkAttachment> {
   int _generation = 0;
   RevealedFile? _audio;
   bool _voiceWithChatKey = false;
+  bool _readerOpen = false;
   bool Function()? _consumeOpenRequest;
   String? _path;
 
@@ -126,7 +127,18 @@ class _DarkAttachmentState extends ConsumerState<DarkAttachment> {
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(
-      onPause: _hide,
+      onPause: () {
+        // Android can pause the activity while its PIN prompt is in front.
+        // Preserve only the empty, pending reader, never a playing voice.
+        if (Platform.isAndroid &&
+            _readerOpen &&
+            _audio == null &&
+            !widget.dark.unlocked &&
+            widget.dark.previewPromptActive) {
+          return;
+        }
+        _hide();
+      },
       onHide: Platform.isWindows ? _hide : null,
     );
     widget.dark.addListener(_changed);
@@ -234,17 +246,24 @@ class _DarkAttachmentState extends ConsumerState<DarkAttachment> {
         _busy = false;
         _decrypting = false;
       });
-      final voice = await showDialog<RevealedFile>(
-        context: context,
-        builder:
-            (_) => _Reader(
-              dark: widget.dark,
-              revision: _revision,
-              path: path,
-              initial: file,
-              wrongPassword: unlocked && file == null,
-            ),
-      );
+      _readerOpen = true;
+      final RevealedFile? voice;
+      try {
+        voice = await showDialog<RevealedFile>(
+          context: context,
+          builder:
+              (_) => _Reader(
+                dark: widget.dark,
+                revision: _revision,
+                path: path,
+                initial: file,
+                wrongPassword: unlocked && file == null,
+                stillHere: () => mounted && widget.dark.current(_revision),
+              ),
+        );
+      } finally {
+        _readerOpen = false;
+      }
       if (_current(generation) && voice != null) {
         _consumeOpenRequest = consume;
         _audio = voice;
@@ -385,8 +404,13 @@ Future<void> showDarkReader(
   return showDialog<void>(
     context: context,
     builder:
-        (_) =>
-            _Reader(dark: dark, revision: revision, packet: packet, path: path),
+        (_) => _Reader(
+          dark: dark,
+          revision: revision,
+          packet: packet,
+          path: path,
+          stillHere: () => context.mounted,
+        ),
   );
 }
 
@@ -394,12 +418,14 @@ class _Reader extends StatefulWidget {
   const _Reader({
     required this.dark,
     required this.revision,
+    required this.stillHere,
     this.packet,
     this.path,
     this.initial,
     this.wrongPassword = false,
   });
   final RevealedFile? initial;
+  final bool Function() stillHere;
   final bool wrongPassword;
   final DarkChat dark;
   final Object revision;
@@ -419,12 +445,16 @@ class _ReaderState extends State<_Reader> {
   String? _text;
   ui.Image? _image;
   bool _busy = false;
+  bool _requestingPreview = false;
   bool _error = false;
   bool _hidden = false;
   late final AppLifecycleListener _lifecycle;
 
   bool get _current =>
-      mounted && widget.dark.current(widget.revision) && widget.dark.writable;
+      mounted &&
+      widget.stillHere() &&
+      widget.dark.current(widget.revision) &&
+      widget.dark.writable;
   bool get _valid => !_hidden && _current;
 
   @override
@@ -436,7 +466,16 @@ class _ReaderState extends State<_Reader> {
     );
     widget.dark.addListener(_hide);
     _error = widget.wrongPassword;
-    if (widget.path != null && widget.initial != null) _read(useChatKey: true);
+    if (widget.path != null && widget.initial != null) {
+      _read(useChatKey: true);
+    } else if (_valid && !widget.dark.unlocked && widget.dark.canResume) {
+      // Only an explicit click on this item can initiate authentication.
+      // Rebuilds, including those caused by the prompt, never ask again.
+      _busy = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _readSaved();
+      });
+    }
   }
 
   void _clear() {
@@ -451,6 +490,11 @@ class _ReaderState extends State<_Reader> {
   }
 
   void _pause() {
+    if (Platform.isAndroid &&
+        _requestingPreview &&
+        widget.dark.previewPromptActive) {
+      return;
+    }
     _hidden = true;
     _hide();
   }
@@ -468,6 +512,47 @@ class _ReaderState extends State<_Reader> {
     super.dispose();
   }
 
+  Future<void> _readSaved() async {
+    try {
+      if (!_active) return;
+      _requestingPreview = true;
+      final packet = widget.packet;
+      if (packet != null) {
+        final text = await widget.dark.previewSavedText(
+          packet,
+          widget.revision,
+          () => _active,
+        );
+        if (_active) _text = text;
+      } else if (widget.path != null) {
+        final file = await widget.dark.previewSavedFile(
+          widget.path!,
+          widget.revision,
+          () => _active,
+        );
+        if (file != null) await _present(file);
+      }
+    } catch (_) {
+      // An unavailable device prompt or a different password on an older
+      // message still allows a manual attempt for this item only.
+    } finally {
+      _requestingPreview = false;
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _present(RevealedFile file, {bool initial = false}) async {
+    if (!_valid || (!initial && !_active)) {
+      file.data.fillRange(0, file.data.length, 0);
+      return;
+    }
+    if (privateVoiceSuffix(file) != null) {
+      Navigator.of(context).pop(file);
+      return;
+    }
+    await _preview(file.name, file.data);
+  }
+
   Future<void> _read({bool useChatKey = false}) async {
     if (!_valid || _busy) return;
     setState(() => _busy = true);
@@ -476,7 +561,7 @@ class _ReaderState extends State<_Reader> {
     try {
       if (widget.packet != null) {
         final text = await DarkMessage.decryptText(widget.packet!, password!);
-        if (_valid) _text = text;
+        if (_active) _text = text;
       } else {
         final file =
             widget.initial ??
@@ -485,15 +570,7 @@ class _ReaderState extends State<_Reader> {
               widget.revision,
               password: password,
             );
-        if (!_valid || (widget.initial == null && !_active)) {
-          file.data.fillRange(0, file.data.length, 0);
-          return;
-        }
-        if (privateVoiceSuffix(file) != null) {
-          if (mounted) Navigator.of(context).pop(file);
-          return;
-        }
-        await _preview(file.name, file.data);
+        await _present(file, initial: widget.initial != null);
       }
     } catch (_) {
       _error = true;
@@ -712,6 +789,8 @@ class _ReaderState extends State<_Reader> {
               Text(uiText("Проверьте пароль и целостность сообщения.")),
             TextField(
               controller: _password,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _read(),
               obscureText: true,
               autocorrect: false,
               enableSuggestions: false,

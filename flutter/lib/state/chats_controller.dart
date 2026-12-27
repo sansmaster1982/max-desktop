@@ -7,11 +7,13 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:maxim_messenger/l10n/strings.dart';
 
+import '../data/local/dark_outbox_policy.dart';
 import '../data/max/models/attach.dart';
 import '../data/max/models/chat.dart';
 import '../data/max/models/message.dart';
 import '../data/max/models/upload_input.dart';
 import 'dark_chat.dart';
+import 'device_protection.dart';
 import 'providers.dart';
 import 'session_controller.dart';
 
@@ -107,6 +109,28 @@ final darkChatProvider = ChangeNotifierProvider.family<DarkChat, int>((
   final onWindows = defaultTargetPlatform == TargetPlatform.windows;
   final chat = DarkChat(
     desktopStorage: onWindows ? auth : null,
+    authorizePreview:
+        (binding) =>
+            ref.read(deviceProtectionProvider).authorizePreview(binding),
+    authorizeResume: (binding) async {
+      final protection = ref.read(deviceProtectionProvider);
+      final allowed = await protection.authorizeResume(binding);
+      final error = protection.error;
+      if (!allowed && error != null) throw DarkChatError(error);
+      return allowed;
+    },
+    resolveProtectionBinding: (key) async {
+      // Old dialogs can still have a chat-scoped verifier. Their preference
+      // must survive the switch to the peer key when encryption is paused.
+      if (!key.contains('_chat_')) return key;
+      final row = await (await messages).db.chat(chatId);
+      if (row?.isGroup == true || row?.isChannel == true) return key;
+      final peer = row?.peerUserId ?? hint;
+      if (peer == null || peer <= 0 || (hint != null && hint != peer)) {
+        throw StateError('Адресат не подтверждён');
+      }
+      return DarkOutboxPolicy.binding(expectedOwner!, chatId, false, peer);
+    },
     holdUnprotected: (binding) async {
       await (await messages).holdUnprotected(chatId, binding);
     },

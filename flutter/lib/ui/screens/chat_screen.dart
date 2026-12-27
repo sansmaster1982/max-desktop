@@ -387,7 +387,14 @@ class ChatScreenState extends ConsumerState<ChatScreen> {
           Icons.copy,
           packet ? uiText("Копировать шифртекст") : uiText("Копировать"),
         ),
-      if (packet) ('read', Icons.key, uiText("Открыть по паролю")),
+      if (packet)
+        (
+          'read',
+          Icons.key,
+          dark.canResume
+              ? uiText("Открыть сообщение")
+              : uiText("Открыть по паролю"),
+        ),
       if (canEdit && file == null)
         ('edit', Icons.edit_outlined, uiText("Редактировать")),
       if (desktop && ordinary && _confirmed(m))

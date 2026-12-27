@@ -231,10 +231,15 @@ final _activeVoice = StateProvider.autoDispose<Object?>((ref) => null);
 // The Windows runner can report no lifecycle state before its first focus
 // transition. An explicit tap on the current route is valid in that case.
 // Never treat a reported inactive, hidden or paused state as foreground.
-bool get _canStartPlayback {
+bool _canStartPlayback(BuildContext context) {
   final state = WidgetsBinding.instance.lifecycleState;
-  return state == AppLifecycleState.resumed ||
+  final active =
+      state == AppLifecycleState.resumed ||
       (state == null && defaultTargetPlatform == TargetPlatform.windows);
+  // The current route may still be mounted behind the app lock.
+  return active &&
+      TickerMode.of(context) &&
+      ModalRoute.isCurrentOf(context) == true;
 }
 
 final voicePlaybackProvider = Provider<LocalPlayback Function(File)>(
@@ -307,9 +312,7 @@ class _InlineVoiceState extends ConsumerState<InlineVoicePlayer> {
     final consume = widget.consumeOpenRequest;
     if (widget.privateVoice == null && widget.startOnOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            _canStartPlayback &&
-            ModalRoute.isCurrentOf(context) == true) {
+        if (mounted && _canStartPlayback(context)) {
           _start();
         }
       });
@@ -317,10 +320,7 @@ class _InlineVoiceState extends ConsumerState<InlineVoicePlayer> {
     }
     if (widget.privateVoice == null || consume == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!consume() ||
-          !mounted ||
-          !_canStartPlayback ||
-          ModalRoute.isCurrentOf(context) != true) {
+      if (!consume() || !mounted || !_canStartPlayback(context)) {
         return;
       }
       _start();
@@ -607,6 +607,7 @@ class _MediaPlayerState extends ConsumerState<_Playback>
   double? _progress;
   bool _ready = false;
   bool _closed = false;
+  bool _autoplay = true;
   bool _voiceStarted = false;
   bool get _audio => widget.voiceOwner != null;
   bool get _current =>
@@ -622,6 +623,7 @@ class _MediaPlayerState extends ConsumerState<_Playback>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (!TickerMode.of(context)) _autoplay = false;
     if (_audio && ModalRoute.isCurrentOf(context) == false && !_closed) {
       _close();
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -635,6 +637,8 @@ class _MediaPlayerState extends ConsumerState<_Playback>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_closed) return;
+    // A delayed decoder can finish between resume and the first locked frame.
+    if (state != AppLifecycleState.resumed) _autoplay = false;
     if (_audio &&
         state != AppLifecycleState.resumed &&
         (!_saving || state == AppLifecycleState.detached)) {
@@ -849,7 +853,7 @@ class _MediaPlayerState extends ConsumerState<_Playback>
       if (!mounted || !_current || client.myProfileId != account) return;
       if (reveal != null) _watchPrivateVoice(player);
       setState(() => _ready = true);
-      if (_canStartPlayback && ModalRoute.of(context)?.isCurrent == true) {
+      if (_autoplay && _canStartPlayback(context)) {
         stage = PlaybackStage.play;
         await player.play();
       }

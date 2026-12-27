@@ -66,7 +66,13 @@ void main() {
       ),
     );
     final guide = File('GUIDE_RU.md').readAsStringSync().replaceAll('\r', '');
-    final sections = guide.split('\n## ').skip(1).toList();
+    // Only the help cards are rendered in the app. GitHub adds two appendices.
+    final chapters = guide.split('\n## ').skip(1).toList();
+    final sections = chapters.take(11).toList();
+    expect(
+      chapters.skip(11).map((chapter) => chapter.split('\n').first),
+      orderedEquals(['Клавиатура Windows', 'Поддержать проект']),
+    );
     expect(sections, hasLength(11));
     expect(find.byType(ExpansionTile), findsNWidgets(11));
     expect(

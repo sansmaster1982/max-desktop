@@ -11,7 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import androidx.lifecycle.Lifecycle
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
@@ -19,7 +19,7 @@ import io.flutter.plugin.common.MethodChannel
 internal class LocalAlerts {
     private var channel: MethodChannel? = null
 
-    fun attach(activity: FlutterActivity, engine: FlutterEngine) {
+    fun attach(activity: FlutterFragmentActivity, engine: FlutterEngine) {
         detach()
         val context = activity.applicationContext
         val prefs = context.getSharedPreferences("local_alerts", Context.MODE_PRIVATE)

@@ -1,8 +1,8 @@
 # MAXIM на Flutter · Стабильная версия 1.3.0
 
-**Windows x64 · 13075. Android и iOS · 13074.** MAXIM — независимый клиент для общения через MAX. Здесь можно найти близкого по имени или номеру, позвонить, отправить фотографию или прослушать голосовое сообщение. Для переписки нужен аккаунт MAX.
+**Windows x64 · 13077. Исходники для Android и iOS.** MAXIM — независимый клиент для общения через MAX. Здесь можно найти близкого по имени или номеру, позвонить, отправить фотографию или прослушать голосовое сообщение. Для переписки нужен аккаунт MAX.
 
-[Windows x64 · ZIP, 38,1 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13075/MAXIM-Flutter-Windows-x64-13075.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13075/MAXIM-Flutter-Windows-x64-13075.sha256) · [Что изменилось](CHANGELOG_RU.md) · [Инструкция](GUIDE_RU.md) · [Выпуски для Windows](https://github.com/sansmaster1982/max-desktop/releases)
+[Windows x64 · ZIP, 38,2 МБ](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13077/MAXIM-Flutter-Windows-x64-13077.zip) · [SHA-256](https://github.com/sansmaster1982/max-desktop/releases/download/v1.3.0-flutter.13077/MAXIM-Flutter-Windows-x64-13077.sha256) · [Что изменилось](CHANGELOG_RU.md) · [Инструкция](GUIDE_RU.md) · [Выпуски для Windows](https://github.com/sansmaster1982/max-desktop/releases)
 
 ## Первые шаги
 
@@ -10,6 +10,14 @@
 - **Для знакомства** на экране входа выберите «Как пользоваться MAXIM» → «Открыть учебный профиль». Переписка в этом режиме остаётся на устройстве.
 - **Чтобы начать разговор**, введите имя в поле «Поиск чатов и людей». Если нужного человека нет в списке, нажмите «Найти человека в MAX». Видимость профиля зависит от настроек собеседника.
 - **Для работы с файлом** удерживайте его на телефоне или щёлкните правой кнопкой мыши на компьютере. Перед пересылкой проверьте чат и режим шифрования.
+
+## Защита входа и переписки
+
+В **«Настройках» → «Блокировка MAXIM»** можно включить подтверждение входа через Windows Hello или PIN-код Windows. После сворачивания выберите блокировку сразу или через 1, 5 либо 15 минут.
+
+В чате с выключенным Dark Message нажмите на защищённое сообщение или файл для разового просмотра. Вся остальная переписка останется скрытой. Чтобы читать весь чат и шифровать новые сообщения, включите переключатель вверху чата. В **«Настройках» → Dark Message** можно отдельно включить подтверждение этого действия.
+
+В выпуске доступен архив для Windows x64. В [исходниках Flutter](https://github.com/sansmaster1982/max-desktop/tree/v1.3.0-flutter.13077/flutter) обновлена и мобильная версия. На Android предусмотрено подтверждение отпечатком или кодом устройства, на iPhone — Face ID, Touch ID или кодом устройства. Способ предлагает система. Публикация этого архива не обновляет приложения в Google Play и TestFlight.
 
 ## Как писать сообщения
 
@@ -29,7 +37,7 @@ Dark Message включается отдельно в каждом чате. П�
 
 ## Исходники
 
-Здесь находится клиент Flutter. [Версия на Python](../) остаётся в корне репозитория. В манифесте указана мобильная версия `1.3.0-beta.3+13074`. Для iOS используется версия `1.3.0 (13074)`. При сборке Windows скрипт задаёт номер 13075.
+Здесь находится клиент Flutter. [Версия на Python](../) остаётся в корне репозитория. В манифесте указана мобильная версия `1.3.0-beta.3+13077`. Для локальной сборки iOS можно указать версию `1.3.0 (13077)`. При сборке Windows скрипт задаёт номер 13077.
 
 Проверенное окружение — Flutter 3.29.2 и Dart 3.7.2. Перейдите в каталог `flutter` и выполните
 
@@ -41,7 +49,7 @@ flutter test --no-pub
 
 ### Android
 
-Для локальной проверки подключите устройство с отладкой USB и выполните `flutter run`. В Windows при проблемах с кириллицей в пути можно использовать `./tool/build_android.ps1 -BuildRoot C:\Build\maxim_android_13074 -BuildNumber 13074`. Укажите отдельный пустой каталог. Для обновления сборки из Google Play используйте тот же канал Google Play. Ключ подписи магазина в репозиторий не входит.
+Для локальной проверки подключите устройство с отладкой USB и выполните `flutter run`. В Windows при проблемах с кириллицей в пути можно использовать `./tool/build_android.ps1 -BuildRoot C:\Build\maxim_android_13077 -BuildNumber 13077`. Укажите отдельный пустой каталог. Для обновления сборки из Google Play используйте тот же канал Google Play. Ключ подписи магазина в репозиторий не входит.
 
 ### Windows x64
 
@@ -49,14 +57,14 @@ flutter test --no-pub
 
 ```powershell
 $env:MAXIM_WEBVIEW2_SDK = 'C:\SDK\Microsoft.Web.WebView2.1.0.4314.35'
-$stage = 'C:\Build\maxim_win_13075'
-./tool/build_windows.ps1 -Stage $stage -BuildNumber 13075
-python -B tool/package_windows.py "$stage/build/windows/x64/runner/Release" --build 13075
+$stage = 'C:\Build\maxim_win_13077'
+./tool/build_windows.ps1 -Stage $stage -BuildNumber 13077
+python -B tool/package_windows.py "$stage/build/windows/x64/runner/Release" --build 13077
 ```
 
 ### iPhone
 
-Сборка требует macOS, Xcode и CocoaPods. Проверить компиляцию без подписи можно командой `flutter build ios --release --no-codesign --build-name=1.3.0 --build-number=13074 --dart-define=MAXIM_BUILD_NUMBER=13074 --dart-define=MAXIM_IOS_PAGES_PUBLISHED=true`. Для установки выберите свою команду разработки, назначьте идентификаторы Runner и MaximShare и настройте общую App Group для обоих компонентов. При изменении группы обновите её имя также в Swift и файле прав. Сертификаты и профили подписи не входят в репозиторий.
+Сборка требует macOS, Xcode и CocoaPods. Проверить компиляцию без подписи можно командой `flutter build ios --release --no-codesign --build-name=1.3.0 --build-number=13077 --dart-define=MAXIM_BUILD_NUMBER=13077 --dart-define=MAXIM_IOS_PAGES_PUBLISHED=true`. Для установки выберите свою команду разработки, назначьте идентификаторы Runner и MaximShare и настройте общую App Group для обоих компонентов. При изменении группы обновите её имя также в Swift и файле прав. Сертификаты и профили подписи не входят в репозиторий.
 
 ## Обратная связь
 

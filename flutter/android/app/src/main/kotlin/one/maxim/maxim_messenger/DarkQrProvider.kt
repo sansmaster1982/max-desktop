@@ -8,7 +8,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileNotFoundException
@@ -60,7 +60,7 @@ class DarkQrProvider : FileProvider() {
             }, delay, TimeUnit.MILLISECONDS)
         }
 
-        fun share(owner: FlutterActivity, png: ByteArray?, result: MethodChannel.Result) {
+        fun share(owner: FlutterFragmentActivity, png: ByteArray?, result: MethodChannel.Result) {
             fun unavailable() = result.error("unavailable", "Сейчас нельзя поделиться QR.", null)
             if (png == null || png.isEmpty() || png.size > 4 * 1024 * 1024) {
                 result.error("invalid", "Некорректное изображение QR.", null)

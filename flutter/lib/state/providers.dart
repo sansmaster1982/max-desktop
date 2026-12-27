@@ -15,6 +15,7 @@ import '../data/repositories/contacts_repository.dart';
 import '../data/repositories/media_repository.dart';
 import '../data/repositories/messages_repository.dart';
 import '../data/repositories/upload_repository.dart';
+import 'device_protection.dart';
 import 'mobile_link.dart';
 import 'windows_alerts.dart';
 import '../ui/widgets/android_alerts_tile.dart';
@@ -112,6 +113,9 @@ final messagesRepositoryProvider = FutureProvider<MessagesRepository>((
     ref.listen(windowsAlertsProvider, (previous, enabled) {
       if (!enabled) unawaited(clearWindowsAlert());
     });
+    ref.listen(deviceProtectionProvider.select((p) => p.appLock), (_, enabled) {
+      if (enabled) unawaited(clearWindowsAlert());
+    });
     if (owner != null) {
       ref.listen(windowsNotificationsProvider(owner), (previous, next) {
         if (!next.banner || !next.showText) unawaited(clearWindowsAlert());
@@ -124,6 +128,7 @@ final messagesRepositoryProvider = FutureProvider<MessagesRepository>((
         (id) =>
             owner == id &&
             windowsInBackground &&
+            !ref.read(deviceProtectionProvider).appLock &&
             ref.read(windowsNotificationsProvider(id)).showText,
     onDesktopMessage:
         Platform.isWindows
@@ -132,7 +137,8 @@ final messagesRepositoryProvider = FutureProvider<MessagesRepository>((
               await signalWindowsMessage(
                 enabled: ref.read(windowsAlertsProvider),
                 options: ref.read(windowsNotificationsProvider(id)),
-                preview: preview,
+                preview:
+                    ref.read(deviceProtectionProvider).appLock ? null : preview,
               );
             }
             : null,

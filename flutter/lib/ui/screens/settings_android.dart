@@ -160,6 +160,11 @@ class _AndroidSettings extends ConsumerWidget {
             'Dark Message',
             () => open(_DarkChats(owner: id)),
           ),
+        row(
+          Icons.phonelink_lock_rounded,
+          uiText("Блокировка MAXIM"),
+          () => open(const AppLockSettingsScreen()),
+        ),
       ]),
       section([
         if (saved != null)
@@ -350,90 +355,103 @@ class _DarkChatsState extends ConsumerState<_DarkChats> {
         child:
             !current
                 ? Center(child: Text(uiText("Профиль изменился")))
-                : chats.when(
-                  loading:
-                      () => const Center(child: CircularProgressIndicator()),
-                  error:
-                      (_, _) => Center(
-                        child: TextButton(
-                          onPressed: () => ref.invalidate(chatsListProvider),
-                          child: Text(uiText("Загрузить чаты ещё раз")),
+                : CustomScrollView(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const DarkResumeSettings(),
+                            const SizedBox(height: 16),
+                            Text(
+                              uiText(
+                                "Выберите чат, чтобы настроить шифрование или обменяться паролем по QR-коду.",
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            TextField(
+                              decoration: InputDecoration(
+                                hintText: uiText("Поиск чата"),
+                                prefixIcon: Icon(Icons.search),
+                              ),
+                              onChanged:
+                                  (value) => setState(() => _query = value),
+                            ),
+                          ],
                         ),
                       ),
-                  data: (items) {
-                    final matches = contactNameMatcher(_query);
-                    final visible =
-                        items
-                            .where(
-                              (chat) =>
-                                  !chat.isHidden &&
-                                  !chat.isArchived &&
-                                  !chat.isChannel &&
-                                  matches(
-                                    chat.isSaved
-                                        ? uiText("Избранное")
-                                        : chat.title,
-                                  ),
-                            )
-                            .toList();
-                    return ListView.builder(
-                      keyboardDismissBehavior:
-                          ScrollViewKeyboardDismissBehavior.onDrag,
-                      itemCount: visible.isEmpty ? 2 : visible.length + 1,
-                      itemBuilder: (context, index) {
-                        if (index == 0) {
-                          return Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(
-                                  uiText(
-                                    "Выберите чат, чтобы настроить шифрование или обменяться паролем по QR-коду.",
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                TextField(
-                                  decoration: InputDecoration(
-                                    hintText: uiText("Поиск чата"),
-                                    prefixIcon: Icon(Icons.search),
-                                  ),
-                                  onChanged:
-                                      (value) => setState(() => _query = value),
-                                ),
-                              ],
+                    ),
+                    chats.when(
+                      loading:
+                          () => const SliverToBoxAdapter(
+                            child: Center(child: CircularProgressIndicator()),
+                          ),
+                      error:
+                          (_, _) => SliverToBoxAdapter(
+                            child: Center(
+                              child: TextButton(
+                                onPressed:
+                                    () => ref.invalidate(chatsListProvider),
+                                child: Text(uiText("Загрузить чаты ещё раз")),
+                              ),
+                            ),
+                          ),
+                      data: (items) {
+                        final matches = contactNameMatcher(_query);
+                        final visible =
+                            items
+                                .where(
+                                  (chat) =>
+                                      !chat.isHidden &&
+                                      !chat.isArchived &&
+                                      !chat.isChannel &&
+                                      matches(
+                                        chat.isSaved
+                                            ? uiText("Избранное")
+                                            : chat.title,
+                                      ),
+                                )
+                                .toList();
+                        if (visible.isEmpty) {
+                          return SliverToBoxAdapter(
+                            child: Center(
+                              child: Text(uiText("Нет подходящих чатов")),
                             ),
                           );
                         }
-                        if (visible.isEmpty) {
-                          return Center(
-                            child: Text(uiText("Нет подходящих чатов")),
-                          );
-                        }
-                        final chat = visible[index - 1];
-                        final title =
-                            chat.isSaved
-                                ? uiText("Избранное")
-                                : chat.title ?? uiText("Чат");
-                        return ListTile(
-                          leading: MaxAvatar(
-                            name: title,
-                            radius: 22,
-                            url: chat.avatarUrl,
-                            seed: chat.id,
-                            saved: chat.isSaved,
-                          ),
-                          title: Text(
-                            title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: const Icon(Icons.chevron_right_rounded),
-                          onTap: () => _showChat(chat, title),
+                        return SliverList.builder(
+                          itemCount: visible.length,
+                          itemBuilder: (context, index) {
+                            final chat = visible[index];
+                            final title =
+                                chat.isSaved
+                                    ? uiText("Избранное")
+                                    : chat.title ?? uiText("Чат");
+                            return ListTile(
+                              leading: MaxAvatar(
+                                name: title,
+                                radius: 22,
+                                url: chat.avatarUrl,
+                                seed: chat.id,
+                                saved: chat.isSaved,
+                              ),
+                              title: Text(
+                                title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: const Icon(Icons.chevron_right_rounded),
+                              onTap: () => _showChat(chat, title),
+                            );
+                          },
                         );
                       },
-                    );
-                  },
+                    ),
+                  ],
                 ),
       ),
     );
@@ -452,6 +470,7 @@ class _DarkChatsState extends ConsumerState<_DarkChats> {
               final owner = ref.watch(maxClientProvider).myProfileId;
               if (owner != widget.owner) return const SizedBox.shrink();
               final provider = darkChatProvider(chat.id);
+              final dark = ref.watch(provider);
               return SafeArea(
                 top: false,
                 child: SingleChildScrollView(
@@ -468,10 +487,15 @@ class _DarkChatsState extends ConsumerState<_DarkChats> {
                         ),
                       ),
                       DarkChatBar(
-                        dark: ref.watch(provider),
+                        dark: dark,
                         chat: chat,
                         retry: () => ref.invalidate(provider),
                       ),
+                      if (dark.protectionBinding case final binding?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: DarkResumePreference(binding: binding),
+                        ),
                     ],
                   ),
                 ),

@@ -1,3 +1,4 @@
+"NSFaceIDUsageDescription" = "Face ID подтверждает вход в MAXIM и повторное включение шифрования Dark Message.";
 "NSPhotoLibraryUsageDescription" = "Доступ к фото нужен для отправки изображений в чат.";
 "NSCameraUsageDescription" = "Камера нужна для подтверждения входа на другом устройстве по QR-коду, обмена паролем Dark Message, видеозвонков, фото и видео в чате.";
 "NSMicrophoneUsageDescription" = "Микрофон нужен для звонков, голосовых сообщений и записи звука при съёмке видео для чата.";

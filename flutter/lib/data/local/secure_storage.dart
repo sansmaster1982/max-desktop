@@ -29,6 +29,27 @@ class SecureStorage {
   final FlutterSecureStorage _backend;
   final Future<Directory> Function() _draftDirectory;
 
+  static const _protectionKey = 'maxim_device_protection_v1';
+
+  Future<String?> readDeviceProtection() async {
+    if (Platform.isIOS &&
+        await _backend.isCupertinoProtectedDataAvailable() == false) {
+      throw StateError('Protected data unavailable');
+    }
+    final value = await _backend.read(key: _protectionKey);
+    if (value == null && await _backend.containsKey(key: _protectionKey)) {
+      throw StateError('Unreadable device protection settings');
+    }
+    return value;
+  }
+
+  Future<void> writeDeviceProtection(String value) async {
+    await _backend.write(key: _protectionKey, value: value);
+    if (await readDeviceProtection() != value) {
+      throw StateError('Device protection settings were not saved');
+    }
+  }
+
   static const _passwordPrefix = 'maxim_dm_password_';
   static const _passwordOptions = IOSOptions(
     accessibility: KeychainAccessibility.unlocked_this_device,
@@ -80,6 +101,11 @@ class SecureStorage {
     }
     return verifier != null;
   }
+
+  Future<bool> hasDarkPassword(String binding) => _backend.containsKey(
+    key: '$_passwordPrefix$binding',
+    iOptions: _passwordOptions,
+  );
 
   Future<String?> readDarkPassword(String binding) => _backend.read(
     key: '$_passwordPrefix$binding',

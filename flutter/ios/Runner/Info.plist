@@ -55,6 +55,8 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Face ID подтверждает вход в MAXIM и повторное включение шифрования Dark Message.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Доступ к фото нужен для отправки изображений в чат.</string>
 	<key>NSCameraUsageDescription</key>

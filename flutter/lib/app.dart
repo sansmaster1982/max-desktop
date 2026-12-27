@@ -8,6 +8,7 @@ import 'state/appearance.dart';
 import 'state/session_controller.dart';
 import 'ui/screens/splash_screen.dart';
 import 'ui/theme/app_theme.dart';
+import 'ui/widgets/app_lock_gate.dart';
 
 class MaximApp extends StatefulWidget {
   const MaximApp({super.key});
@@ -34,6 +35,7 @@ class _MaximAppState extends State<MaximApp> {
           ),
       ],
       child: MaximView(
+        protectSession: true,
         home: Consumer(
           builder: (context, ref, _) {
             ref.listen(sessionProvider, (prev, next) {
@@ -60,8 +62,9 @@ class _MaximAppState extends State<MaximApp> {
 }
 
 class MaximView extends ConsumerWidget {
-  const MaximView({super.key, required this.home});
+  const MaximView({super.key, required this.home, this.protectSession = false});
   final Widget home;
+  final bool protectSession;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -74,7 +77,10 @@ class MaximView extends ConsumerWidget {
             localizationsDelegates: GlobalMaterialLocalizations.delegates,
             locale: appLanguage.selected,
             localeListResolutionCallback: appLanguage.resolve,
-            builder: appLanguage.buildLocalized,
+            builder: (context, navigator) {
+              final child = appLanguage.buildLocalized(context, navigator);
+              return protectSession ? AppLockGate(child: child) : child;
+            },
             title: AppMeta.name,
             debugShowCheckedModeBanner: false,
             theme: AppTheme.light(),

@@ -377,7 +377,7 @@ void main() {
       expect(savedRow, findsOneWidget);
       expect(find.text('Скрытый'), findsNothing);
       expect(find.text('Из архива'), findsNothing);
-      expect(find.byType(Switch), findsNothing);
+      expect(find.byKey(const ValueKey('darkResumeSwitch')), findsOneWidget);
       await tester.enterText(find.byType(TextField), 'избр');
       await tester.pumpAndSettle();
       expect(find.text('Я'), findsNothing);
@@ -421,8 +421,34 @@ void main() {
       expect(find.textContaining('Сеть TLS'), findsOneWidget);
       expect(find.text('Версия приложения'), findsOneWidget);
       expect(find.text('Уведомления'), findsNothing);
-      expect(find.text('Dark Message'), findsNothing);
+      expect(find.text('Dark Message'), findsOneWidget);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
+    'Both protection settings are reachable on mobile',
+    (tester) async {
+      await mount(tester, _Client());
+      for (final page
+          in {
+            'Блокировка MAXIM': 'appLockSwitch',
+            'Dark Message': 'darkResumeSwitch',
+          }.entries) {
+        final row = find.text(page.key);
+        await tester.ensureVisible(row);
+        await tester.pumpAndSettle();
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        final toggle = find.byKey(ValueKey(page.value));
+        expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+      }
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
   );
 }

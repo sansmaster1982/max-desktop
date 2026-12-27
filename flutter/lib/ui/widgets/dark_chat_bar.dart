@@ -6,6 +6,7 @@ import '../../data/max/models/chat.dart';
 import '../../state/dark_chat.dart';
 import 'dark_qr_exchange.dart';
 import 'dark_qr_image.dart';
+import 'protection_settings.dart';
 
 // Locking access to a chat is distinct from blocking the other person.
 ({String lock, String unlock}) get _accessLabels => switch (uiLanguage) {
@@ -40,15 +41,24 @@ class DarkChatBar extends StatefulWidget {
 class _DarkChatBarState extends State<DarkChatBar> {
   Object? _resumeAttempt;
   Object? _resumeFailedAt;
+  String? _resumeError;
 
   @override
   void didUpdateWidget(DarkChatBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.dark, widget.dark) ||
         oldWidget.chat.id != widget.chat.id) {
+      if (_resumeAttempt != null) oldWidget.dark.cancelPendingApproval();
       _resumeAttempt = null;
       _resumeFailedAt = null;
+      _resumeError = null;
     }
+  }
+
+  @override
+  void dispose() {
+    if (_resumeAttempt != null) widget.dark.cancelPendingApproval();
+    super.dispose();
   }
 
   Future<void> _resume(DarkChat dark, Object revision) async {
@@ -56,21 +66,63 @@ class _DarkChatBarState extends State<DarkChatBar> {
     setState(() {
       _resumeAttempt = attempt;
       _resumeFailedAt = null;
+      _resumeError = null;
     });
-    var failed = false;
+    String? error;
     try {
       await dark.resumeEncryption(revision);
+    } on DarkResumeCancelled catch (denied) {
+      if (mounted &&
+          identical(_resumeAttempt, attempt) &&
+          dark.current(revision) &&
+          dark.canResume &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        _settings(denied: denied);
+      }
+    } on DarkChatError catch (e) {
+      error = e.message;
     } catch (_) {
-      failed = true;
+      error = uiText("Не удалось применить настройки.");
     } finally {
       // A new account can open a chat with the same numeric ID.
       if (mounted && identical(_resumeAttempt, attempt)) {
         setState(() {
           _resumeAttempt = null;
-          if (failed && dark.current(revision)) _resumeFailedAt = revision;
+          if (error != null && dark.current(revision)) {
+            _resumeFailedAt = revision;
+            _resumeError = error;
+          }
         });
       }
     }
+  }
+
+  void _settings({
+    bool disable = false,
+    bool qr = false,
+    DarkResumeCancelled? denied,
+  }) {
+    final dark = widget.dark;
+    final chat = widget.chat;
+    final revision = dark.revision;
+    if ((_resumeAttempt != null && denied == null) ||
+        !dark.available ||
+        dark.busy) {
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    showDialog<void>(
+      context: context,
+      builder:
+          (_) => _Settings(
+            dark: dark,
+            chat: chat,
+            revision: revision,
+            disable: disable,
+            qr: qr,
+            denied: denied,
+          ),
+    );
   }
 
   @override
@@ -96,23 +148,13 @@ class _DarkChatBarState extends State<DarkChatBar> {
     final resumeFailed = dark.canResume && identical(_resumeFailedAt, revision);
     final colors = Theme.of(context).colorScheme;
     final locked = dark.enabled && !dark.unlocked;
-    void settings({bool disable = false, bool qr = false}) {
-      if (_resumeAttempt != null || !dark.available || dark.busy) return;
-      FocusScope.of(context).unfocus();
-      showDialog<void>(
-        context: context,
-        builder:
-            (_) => _Settings(dark: dark, chat: chat, disable: disable, qr: qr),
-      );
-    }
-
     final status =
         dark.failed
             ? uiText("Ошибка настроек. Повторить")
             : !dark.available || resuming
             ? uiText("Проверка настроек…")
             : resumeFailed
-            ? uiText("Не удалось применить настройки.")
+            ? _resumeError!
             : locked
             ? uiText("Разблокировать чат")
             : dark.unlocked
@@ -143,7 +185,7 @@ class _DarkChatBarState extends State<DarkChatBar> {
                 ? null
                 : dark.failed
                 ? retry
-                : settings,
+                : _settings,
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal:
@@ -228,7 +270,7 @@ class _DarkChatBarState extends State<DarkChatBar> {
                           ? uiText("Показать QR-код")
                           : uiText("Обмен паролем по QR"),
                   onPressed:
-                      dark.busy || resuming ? null : () => settings(qr: true),
+                      dark.busy || resuming ? null : () => _settings(qr: true),
                   icon: Icon(Icons.qr_code_2, size: 22),
                 ),
               if (dark.unlocked && !(tight && resuming))
@@ -268,7 +310,7 @@ class _DarkChatBarState extends State<DarkChatBar> {
                             if (value && dark.canResume) {
                               _resume(dark, revision);
                             } else {
-                              settings(disable: dark.unlocked);
+                              _settings(disable: dark.unlocked);
                             }
                           }
                           : null,
@@ -285,18 +327,22 @@ class _Settings extends StatefulWidget {
   const _Settings({
     required this.dark,
     required this.chat,
+    required this.revision,
     required this.disable,
     required this.qr,
+    required this.denied,
   });
   final DarkChat dark;
   final MaxChat chat;
+  final Object revision;
   final bool disable;
   final bool qr;
+  final DarkResumeCancelled? denied;
   @override
   State<_Settings> createState() => _SettingsState();
 }
 
-enum _Page { options, password, disable }
+enum _Page { options, password, disable, resume }
 
 class _SettingsState extends State<_Settings> {
   // Keep an explicit opt-out across dialogs for the same live chat. This
@@ -308,9 +354,11 @@ class _SettingsState extends State<_Settings> {
 
   final _phrase = TextEditingController();
   final _confirm = TextEditingController();
-  late Object _revision = widget.dark.revision;
+  late Object _revision = widget.revision;
   late _Page _page =
-      widget.disable
+      widget.denied != null
+          ? _Page.resume
+          : widget.disable
           ? _Page.disable
           : widget.dark.unlocked
           ? _Page.options
@@ -324,26 +372,13 @@ class _SettingsState extends State<_Settings> {
       _page == _Page.options ? widget.dark.remembered : _saveByDefault;
   String? _source;
   int _epoch = 0;
-  String? _error;
+  late String? _error = widget.denied?.message;
   late final AppLifecycleListener _lifecycle;
 
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(
-      onPause: () {
-        _epoch++;
-        _phrase.clear();
-        _confirm.clear();
-        if (mounted) {
-          setState(() {
-            _source = null;
-            _generated = false;
-            _visible = false;
-          });
-        }
-      },
-    );
+    _lifecycle = AppLifecycleListener(onHide: _hide);
     if (widget.qr && widget.dark.unlocked) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !widget.dark.current(_revision)) return;
@@ -352,8 +387,22 @@ class _SettingsState extends State<_Settings> {
     }
   }
 
+  void _clearInput() {
+    _phrase.clear();
+    _confirm.clear();
+    _source = null;
+    _generated = _visible = false;
+  }
+
+  void _hide() {
+    _epoch++;
+    if (_page == _Page.resume && _busy) widget.dark.cancelPendingApproval();
+    if (mounted) setState(_clearInput);
+  }
+
   @override
   void dispose() {
+    if (_busy) widget.dark.cancelPendingApproval();
     _lifecycle.dispose();
     _phrase.dispose();
     _confirm.dispose();
@@ -540,9 +589,23 @@ class _SettingsState extends State<_Settings> {
         _optedOut[dark] = true;
         if (mounted) setState(() => _remember = false);
       }
-    } catch (_) {
+    } on DarkResumeCancelled catch (denied) {
+      if (resume && _valid(_epoch) && dark.canResume) {
+        setState(() {
+          _clearInput();
+          _page = _Page.resume;
+          _error = denied.message;
+        });
+      }
+    } catch (e) {
       if (mounted) {
-        setState(() => _error = uiText("Не удалось применить настройки."));
+        setState(
+          () =>
+              _error =
+                  e is DarkChatError
+                      ? e.message
+                      : uiText("Не удалось применить настройки."),
+        );
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -551,7 +614,8 @@ class _SettingsState extends State<_Settings> {
 
   Future<void> _save() async {
     final dark = widget.dark;
-    if (_busy || !dark.current(_revision)) return;
+    if (_busy || !_valid(_epoch)) return;
+    final resume = _page == _Page.resume;
     final password = _page == _Page.disable ? null : _phrase.text;
     final showGenerated = _generated && password != null;
     final epoch = _epoch;
@@ -560,7 +624,9 @@ class _SettingsState extends State<_Settings> {
         setState(() => _error = uiText("Введите пароль."));
         return;
       }
-      if ((!dark.enabled || dark.unlocked) && password != _confirm.text) {
+      if (!resume &&
+          (!dark.enabled || dark.unlocked) &&
+          password != _confirm.text) {
         setState(() => _error = uiText("Пароли не совпадают."));
         return;
       }
@@ -568,8 +634,19 @@ class _SettingsState extends State<_Settings> {
     setState(() {
       _busy = true;
       _error = null;
+      if (resume) _clearInput();
     });
     try {
+      if (resume) {
+        // A fallback verifies the existing password only. It must never
+        // enter the setup flow, which can replace a paused chat password.
+        await dark.resumeWithPassword(_revision, password!);
+        _optedOut[dark] = false;
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.pop(context);
+        }
+        return;
+      }
       await dark.configure(_revision, password, remember: _remember);
       _optedOut[dark] = !_remember;
       if (!mounted) return;
@@ -588,6 +665,8 @@ class _SettingsState extends State<_Settings> {
       } else {
         Navigator.pop(context);
       }
+    } on DarkResumeCancelled {
+      if (mounted) setState(() => _busy = false);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -609,6 +688,7 @@ class _SettingsState extends State<_Settings> {
       enableSuggestions: false,
       enableIMEPersonalizedLearning: false,
       autocorrect: false,
+      onSubmitted: _page == _Page.resume ? (_) => _save() : null,
       onChanged: (_) {
         if (_source != null || _error != null || _generated) {
           setState(() {
@@ -693,9 +773,13 @@ class _SettingsState extends State<_Settings> {
                     title: Text(uiText("Оставить пароль на этом устройстве")),
                     subtitle: Text(
                       _remember
-                          ? uiText(
-                            "Шифрование можно будет включить одним нажатием.",
-                          )
+                          ? dark.protectionBinding == null
+                              ? uiText(
+                                "Шифрование можно будет включить одним нажатием.",
+                              )
+                              : uiText(
+                                "Для включения шифрования не придётся вводить пароль чата.",
+                              )
                           : uiText(
                             "При следующем включении придётся снова ввести пароль.",
                           ),
@@ -706,6 +790,8 @@ class _SettingsState extends State<_Settings> {
                             ? null
                             : (v) => setState(() => _remember = v == true),
                   ),
+                ] else if (_page == _Page.resume) ...[
+                  _field(_phrase, uiText("Пароль чата")),
                 ] else if (_page == _Page.options) ...[
                   Text(
                     uiText("Код сверки  {0}", [dark.fingerprint]),
@@ -840,6 +926,14 @@ class _SettingsState extends State<_Settings> {
                     const SizedBox(height: 10),
                   ],
                   _rememberOption(),
+                ],
+                if (dark.protectionBinding case final binding?
+                    when _page != _Page.resume) ...[
+                  const Divider(),
+                  IgnorePointer(
+                    ignoring: _busy,
+                    child: DarkResumePreference(binding: binding),
+                  ),
                 ],
                 if (_error != null)
                   Text(

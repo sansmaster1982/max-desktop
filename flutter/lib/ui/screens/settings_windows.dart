@@ -5,6 +5,7 @@ enum _SettingsPage {
   invite('Пригласить друзей', Icons.link_rounded),
   notifications('Уведомления', Icons.notifications_none_rounded, divider: true),
   security('Безопасность', Icons.lock_outline_rounded),
+  appLock('Блокировка MAXIM', Icons.phonelink_lock_rounded),
   devices('Устройства', Icons.devices_rounded),
   messages('Сообщения', Icons.chat_bubble_outline_rounded),
   dark('Dark Message', Icons.shield_outlined),
@@ -232,6 +233,7 @@ class _SettingsDetail extends ConsumerWidget {
     final confirmed = id != null && id > 0;
     final body = switch (page) {
       _SettingsPage.security => const SecurityScreen(),
+      _SettingsPage.appLock => const AppLockSettingsScreen(),
       _SettingsPage.support => const SupportProjectScreen(),
       _SettingsPage.devices => const DevicesScreen(),
       _SettingsPage.folders => const FoldersScreen(),

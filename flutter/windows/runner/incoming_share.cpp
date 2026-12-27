@@ -82,7 +82,7 @@ bool Decode(const wchar_t* command, flutter::EncodableList* files) {
 
 bool IncomingShare::RelayToRunning() {
   const auto args = GetCommandLineArguments();
-  if (args.empty() || args.front() != "--maxim-send") return false;
+  if (!args.empty() && args.front() != "--maxim-send") return false;
   const auto exe = Executable();
   HWND found = nullptr;
   EnumWindows([](HWND candidate, LPARAM param) -> BOOL {
@@ -101,6 +101,13 @@ bool IncomingShare::RelayToRunning() {
     return FALSE;
   }, reinterpret_cast<LPARAM>(&found));
   if (!found || exe.empty()) return false;
+  // Keep one live set of security preferences for this installation.
+  // Reopening the shortcut must go through the existing lock screen.
+  if (args.empty()) {
+    if (IsIconic(found)) ShowWindowAsync(found, SW_RESTORE);
+    SetForegroundWindow(found);
+    return true;
+  }
   auto command = GetCommandLineW();
   COPYDATASTRUCT packet{kFiles, static_cast<DWORD>((wcslen(command) + 1) * sizeof(wchar_t)), command};
   DWORD_PTR result = 0;

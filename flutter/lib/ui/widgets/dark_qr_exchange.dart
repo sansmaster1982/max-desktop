@@ -9,6 +9,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:maxim_messenger/l10n/strings.dart';
 
 import '../../core/dark_message.dart';
+import 'device_qr_scanner.dart' show VisibleQrCamera;
 import 'windows_attachment_save.dart';
 
 bool get windowsDarkQr => defaultTargetPlatform == TargetPlatform.windows;
@@ -126,7 +127,7 @@ class _DarkQrScannerState extends State<DarkQrScanner> {
         child: Column(
           children: [
             Expanded(
-              child: MobileScanner(
+              child: VisibleQrCamera(
                 onDetect: _onDetect,
                 errorBuilder:
                     (_, error) => Center(

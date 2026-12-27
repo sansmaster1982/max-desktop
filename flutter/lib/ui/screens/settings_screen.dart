@@ -31,6 +31,7 @@ import '../widgets/android_alerts_tile.dart';
 import '../widgets/dark_chat_bar.dart';
 import '../widgets/language_picker.dart';
 import '../widgets/max_avatar.dart';
+import '../widgets/protection_settings.dart';
 import 'chat_screen.dart';
 import 'chats_list_screen.dart';
 import 'contacts_screen.dart';
@@ -52,7 +53,7 @@ part 'settings_windows_strings.dart';
 
 const _buildNumber = String.fromEnvironment(
   'MAXIM_BUILD_NUMBER',
-  defaultValue: '13074',
+  defaultValue: '13077',
 );
 
 Map<ThemeMode, String> get _themeLabels => {
@@ -229,6 +230,32 @@ class SettingsScreen extends ConsumerWidget {
                                 ),
                               ),
                         ),
+                        if (defaultTargetPlatform == TargetPlatform.iOS) ...[
+                          ListTile(
+                            leading: const Icon(Icons.lock_outline_rounded),
+                            title: Text(uiText("Блокировка MAXIM")),
+                            trailing: chevron,
+                            onTap:
+                                () => Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder:
+                                        (_) => const AppLockSettingsScreen(),
+                                  ),
+                                ),
+                          ),
+                          if (owner != null && owner > 0)
+                            ListTile(
+                              leading: const Icon(Icons.shield_outlined),
+                              title: const Text('Dark Message'),
+                              trailing: chevron,
+                              onTap:
+                                  () => Navigator.of(context).push(
+                                    MaterialPageRoute<void>(
+                                      builder: (_) => _DarkChats(owner: owner),
+                                    ),
+                                  ),
+                            ),
+                        ],
                       ],
                     ),
                     _Section(

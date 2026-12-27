@@ -377,6 +377,7 @@ void main() {
     await mount(tester, _Client(), width: 640);
     for (final key in [
       'accounts',
+      'appLock',
       'dark',
       'messages',
       'help',
@@ -385,6 +386,9 @@ void main() {
       'business',
     ]) {
       await open(tester, key);
+      if (key == 'appLock' || key == 'dark') {
+        expect(find.text('Windows Hello или PIN-код Windows'), findsOneWidget);
+      }
       if (key == 'help') expect(find.text('help.max.ru'), findsOneWidget);
       expect(find.text('Настройки'), findsOneWidget);
       expect(find.text('Ирина Иванова'), findsOneWidget);

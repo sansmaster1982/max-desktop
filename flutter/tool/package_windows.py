@@ -36,6 +36,7 @@ NOTICES = {
 PLUGINS = {
     "file_selector_windows",
     "flutter_secure_storage_windows",
+    "local_auth_windows",
     "media_kit_libs_windows_video",
     "media_kit_video",
     "permission_handler_windows",
@@ -58,13 +59,10 @@ ASSETS = {
 }
 
 
-def bundle(source: Path, number: int) -> None:
+def validated_payload(source: Path) -> dict[str, Path]:
+    """Allowlisted release files and notices shared by ZIP and Store builds."""
     root = Path(__file__).resolve().parents[1]
     source = source.resolve(strict=True)
-    target = root / "build" / "distributions" / f"MAXIM-Flutter-Windows-x64-{number}"
-    archive = target.with_suffix(".zip")
-    if target.exists() or archive.exists():
-        raise SystemExit("Output already exists. Choose a new build number.")
     required = RUNTIME | {f"{name}_plugin.dll" for name in PLUGINS}
     required |= {"data/flutter_assets/" + name for name in ASSETS}
     all_files = {
@@ -93,20 +91,27 @@ def bundle(source: Path, number: int) -> None:
     manifest = json.loads((source / "data/flutter_assets/AssetManifest.json").read_bytes())
     if not set(manifest).issubset(ASSETS):
         raise SystemExit("Review newly declared assets before packaging.")
+    return {name: source / name for name in required} | docs
+
+
+def bundle(source: Path, number: int) -> None:
+    root = Path(__file__).resolve().parents[1]
+    target = root / "build" / "distributions" / f"MAXIM-Flutter-Windows-x64-{number}"
+    archive = target.with_suffix(".zip")
+    if target.exists() or archive.exists():
+        raise SystemExit("Output already exists. Choose a new build number.")
+    files = validated_payload(source)
     target.mkdir(parents=True)
-    for name in sorted(required):
+    for name, file in sorted(files.items()):
         dest = target / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / name, dest)
-    for name, document in docs.items():
-        (target / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(document, target / name)
+        shutil.copyfile(file, dest)
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=7) as out:
         for file in sorted(target.rglob("*")):
             if file.is_file():
                 out.write(file, file.relative_to(target.parent))
     with zipfile.ZipFile(archive) as check:
-        expected = {target.name + "/" + n for n in required | set(docs)}
+        expected = {target.name + "/" + n for n in files}
         if set(check.namelist()) != expected or check.testzip() is not None:
             raise SystemExit("ZIP verification failed")
     digest = sha256(archive.read_bytes()).hexdigest()

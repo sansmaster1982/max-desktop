@@ -8,7 +8,7 @@ import android.os.ParcelFileDescriptor
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileNotFoundException
@@ -98,7 +98,7 @@ class AttachmentShareProvider : FileProvider() {
             return if (types.all { it.substringBefore('/') == family }) "$family/*" else "*/*"
         }
 
-        fun share(owner: FlutterActivity, entries: List<*>, reply: MethodChannel.Result) {
+        fun share(owner: FlutterFragmentActivity, entries: List<*>, reply: MethodChannel.Result) {
             require(entries.size in 1..32)
             val app = owner.applicationContext
             val staged = File(app.cacheDir, "maxim-share")

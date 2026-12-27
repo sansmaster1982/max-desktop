@@ -7,7 +7,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileNotFoundException
@@ -111,7 +111,7 @@ class AttachmentViewProvider : FileProvider() {
         }
 
         fun open(
-            owner: FlutterActivity, source: File, name: String, hint: String,
+            owner: FlutterFragmentActivity, source: File, name: String, hint: String,
             result: MethodChannel.Result
         ) {
             val app = owner.applicationContext

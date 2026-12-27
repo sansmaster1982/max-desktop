@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Stage,
-    [ValidateRange(1,999999)][int]$BuildNumber = 13075,
+    [ValidateRange(1,999999)][int]$BuildNumber = 13077,
     [switch]$LoginDiagnostics,
     [switch]$Offline,
     [switch]$ReuseStage

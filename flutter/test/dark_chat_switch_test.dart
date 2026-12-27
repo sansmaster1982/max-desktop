@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maxim_messenger/core/dark_message.dart';
@@ -11,7 +12,7 @@ import 'package:maxim_messenger/ui/widgets/dark_chat_bar.dart';
 const _binding = 'maxim_dm_v1_42_peer_77';
 
 class _CountingChat extends DarkChat {
-  _CountingChat({required super.binding});
+  _CountingChat({required super.binding, super.authorizeResume});
 
   int attempts = 0;
   late Future<void> pending;
@@ -30,6 +31,11 @@ class _CountingChat extends DarkChat {
   Future<void> resumeEncryption(Object revision) {
     attempts++;
     return pending = super.resumeEncryption(revision);
+  }
+
+  @override
+  Future<void> resumeWithPassword(Object revision, String password) {
+    return pending = super.resumeWithPassword(revision, password);
   }
 }
 
@@ -50,6 +56,89 @@ Widget _screen(DarkChat dark, {bool compact = false}) => MaterialApp(
 
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  for (final viaSettings in [false, true]) {
+    testWidgets(
+      'Only the current chat password resumes after canceling device auth '
+      'via ${viaSettings ? "settings" : "the switch"}',
+      (tester) async {
+        const password = 'test chat password';
+        final initial = DarkChat(binding: () async => _binding);
+        addTearDown(initial.dispose);
+        await initial.ready;
+        await tester.runAsync(
+          () => initial.configure(initial.revision, password),
+        );
+        final fingerprint = initial.fingerprint;
+        await initial.configure(initial.revision, null, remember: true);
+        var prompts = 0;
+        final chat = _CountingChat(
+          binding: () async => _binding,
+          authorizeResume: (_) async {
+            prompts++;
+            return false;
+          },
+        );
+        addTearDown(chat.dispose);
+        await chat.ready;
+        await tester.pumpWidget(ProviderScope(child: _screen(chat)));
+        if (viaSettings) {
+          await tester.tap(find.text('Шифрование выключено'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Включить с сохранённым паролем'));
+        } else {
+          await tester.tap(find.byType(Switch));
+        }
+        await tester.pumpAndSettle();
+        expect(prompts, 1);
+        expect(chat.canResume, isTrue);
+        expect(find.byType(TextField), findsOneWidget);
+        expect(find.text('Пароль чата'), findsOneWidget);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).obscureText,
+          isTrue,
+        );
+        expect(find.text('Создать пароль для QR'), findsNothing);
+
+        Future<void> enter(String value, {bool correct = false}) async {
+          await tester.enterText(find.byType(TextField), value);
+          final button = find.widgetWithText(FilledButton, 'Включить');
+          await tester.ensureVisible(button);
+          final submit = tester.widget<FilledButton>(button).onPressed!;
+          await tester.runAsync(() async {
+            submit();
+            if (correct) {
+              await chat.pending;
+            } else {
+              await expectLater(chat.pending, throwsA(isA<DarkChatError>()));
+            }
+          });
+          await tester.pumpAndSettle();
+        }
+
+        await enter('wrong');
+        expect(
+          find.text('Неверный пароль или повреждены настройки.'),
+          findsOneWidget,
+        );
+        expect(chat.canResume, isTrue);
+        expect(chat.unlocked, isFalse);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          isEmpty,
+        );
+        await enter(password, correct: true);
+        expect(chat.fingerprint, fingerprint);
+        expect(chat.remembered, isTrue);
+        expect(chat.unlocked, isTrue);
+        expect(prompts, 1);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.text('Шифрование включено'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+      timeout: const Timeout(Duration(minutes: 1)),
+    );
+  }
 
   testWidgets(
     'First switch-off defaults to keeping an unsaved generated password',

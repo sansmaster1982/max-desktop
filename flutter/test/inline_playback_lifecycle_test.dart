@@ -26,6 +26,20 @@ class _Owner extends Fake implements MaxClient {
   int get myProfileId => 7;
 }
 
+class _PendingVideo extends FakeVoicePlayer {
+  final ready = Completer<void>();
+
+  @override
+  Future<int> create(DataSource source) async {
+    final id = await super.create(source);
+    await ready.future;
+    return id;
+  }
+
+  @override
+  Widget buildView(int playerId) => const SizedBox();
+}
+
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
   final Directory root;
@@ -106,6 +120,75 @@ Uint8List _wave() {
 }
 
 void main() {
+  testWidgets('A delayed video stays silent behind the lock and after unlock', (
+    tester,
+  ) async {
+    final root = Directory.systemTemp.createTempSync('maxim-video-lock-test-');
+    final paths = PathProviderPlatform.instance;
+    final player = VideoPlayerPlatform.instance;
+    final fake = _PendingVideo();
+    final visible = ValueNotifier(true);
+    PathProviderPlatform.instance = _Paths(root);
+    VideoPlayerPlatform.instance = fake;
+    addTearDown(() {
+      visible.dispose();
+      PathProviderPlatform.instance = paths;
+      VideoPlayerPlatform.instance = player;
+      root.deleteSync(recursive: true);
+    });
+    final source = File(p.join(root.path, 'clip.mp4'))
+      ..writeAsBytesSync('0000ftypisom'.codeUnits);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [maxClientProvider.overrideWithValue(_Owner())],
+        child: MaterialApp(
+          builder:
+              (_, child) => ValueListenableBuilder(
+                valueListenable: visible,
+                builder:
+                    (_, show, _) => TickerMode(enabled: show, child: child!),
+              ),
+          home: const Scaffold(body: Text('Chat')),
+        ),
+      ),
+    );
+    MediaPlayerScreen.open(
+      tester.element(find.text('Chat')),
+      MaxAttach(type: MaxAttachType.video, localPath: source.path),
+      17,
+      5,
+    );
+    // File access and releasing the decoder complete on the real I/O loop.
+    Future<void> waitForPlatform(bool Function() done) async {
+      for (var i = 0; i < 100 && !done(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+    }
+
+    await tester.pump();
+    await waitForPlatform(() => fake.sources.isNotEmpty);
+    expect(fake.sources, ['clip.mp4']);
+    visible.value = false;
+    await tester.pump();
+    fake.ready.complete();
+    await tester.pump();
+    expect(fake.starts, isEmpty);
+    visible.value = true;
+    await tester.pumpAndSettle();
+    expect(fake.starts, isEmpty);
+    await tester.tap(find.byTooltip('Воспроизвести'));
+    await tester.pump();
+    expect(fake.starts, [1]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await waitForPlatform(() => fake.disposed.isNotEmpty);
+    expect(fake.disposed, [1]);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'Protected voice never plays the envelope, and temporary audio is cleared on background',
     (tester) async {
